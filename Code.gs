@@ -418,25 +418,23 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
       return { success: false, message: "商品リンクを確認できないため転記を保留しました。承認待ちシートの「商品リンク」列にTikTok Shopの商品URLを入力して再承認してください。対象行: " + unresolvedRows.join(", ") };
     }
 
-    // 転記前に全行の発送シートURLを「店舗発送依頼先情報」タブ（J列→F列）から解決・検証
+    // 転記前に、対象行の店舗名をマスタで照合して発送先を検証する。
     const missingBrands = [];
     const resolvedItems = targetRows.map(r => {
       const brandName = String(r.rowData[columns.shopName - 1] || "").trim();
-      const shopInfo  = resolveShopInfoByName(ss, brandName);
-      const url       = shopInfo && shopInfo.shopSheetUrl ? shopInfo.shopSheetUrl : "";
+      const shopInfo = resolveShopInfoByName(ss, brandName);
+      const url = shopInfo.shopSheetUrl;
       if (!url) {
-        missingBrands.push({ rowIndex: r.rowIndex, brandName: brandName || "（未入力）" });
+        missingBrands.push({ rowIndex: r.rowIndex, brandName: brandName || "（未入力）", issue: shopInfo.issue });
       }
       return { row: r, brandName: brandName, shopInfo: shopInfo, shopSheetUrl: url };
     });
 
     if (missingBrands.length > 0) {
-      const errMsg = "《要対応》発送シート未特定（店舗発送依頼先情報のJ列・F列確認）";
-      missingBrands.forEach(m => updatePendingStatus(pendingSheet, columns.status, m.rowIndex, errMsg));
-      const names = [...new Set(missingBrands.map(m => m.brandName))].join(", ");
+      missingBrands.forEach(m => updatePendingStatus(pendingSheet, columns.status, m.rowIndex, "《要対応》" + m.issue));
       return {
         success: false,
-        message: "店舗の発送シートが見つかりませんでした。\n「" + cfg.SHEET_NAME_SHOP_MASTER + "」タブのJ列（ブランド名）とF列（発送シートリンク）を確認してください。\n\n対象ブランド: " + names
+        message: "発送シートを特定できませんでした。\n" + missingBrands.map(m => m.rowIndex + "行目 " + m.brandName + "（" + m.issue + "）").join("\n")
       };
     }
 
@@ -919,70 +917,60 @@ function isPhoneHeader_(header) {
 // 店舗マスタから店舗情報を取得
 // =============================================
 
-/**
- * ブランド名（承認待ちシートの「店舗名」列）から「店舗発送依頼先情報」タブのJ列を検索し、
- * 「発送シート」列（F列）にあるスプレッドシートURL等の店舗情報を取得する。
- * J列は "A\B\C" / "A\\B\\C" のようなバックスラッシュ区切りの複数ブランド表記に対応。
- */
+/** 店舗名とJ列の別名を照合し、該当する一行から発送先を取得する。 */
 function resolveShopInfoByName(ss, brandName) {
-  if (!brandName || !String(brandName).trim()) return null;
-  const target = String(brandName).trim();
+  const target = String(brandName || "").trim();
+  if (!target) return { issue: "店舗名が空欄" };
+
   const cfg = getConfig();
-  let masterSheet = ss.getSheetByName(cfg.SHEET_NAME_SHOP_MASTER) || ss.getSheetByName("\u5e97\u8217\u30de\u30b9\u30bf");
-  if (!masterSheet) return null;
+  const master = ss.getSheetByName(cfg.SHEET_NAME_SHOP_MASTER) || ss.getSheetByName("店舗マスタ");
+  if (!master) return { issue: "店舗マスタが見つかりません" };
 
-  const lastRow = masterSheet.getLastRow();
-  if (lastRow <= 1) return null;
+  const lastRow = master.getLastRow();
+  if (lastRow < 2) return { issue: "店舗マスタに一致する店名がありません" };
 
-  // 1行目のヘッダーから「発送シート」列を特定（見つからなければデフォルトF列=index 5）
-  const maxCols = Math.max(masterSheet.getLastColumn(), 10);
-  const values  = masterSheet.getRange(1, 1, lastRow, maxCols).getValues();
-  const header  = values[0] || [];
+  const values = master.getRange(1, 1, lastRow, Math.max(master.getLastColumn(), 10)).getValues();
+  const normalize = value => String(value || "").replace(/[\s\u3000]/g, "").toLowerCase();
+  const headers = values[0].map(normalize);
+  const shopCol = headers.includes("ショップ") ? headers.indexOf("ショップ") : 0;
+  const aliasCol = 9;
+  const urlCol = headers.indexOf("発送シート");
+  const similarUrlCol = headers.findIndex(header => header.includes("発送シート"));
+  const shippingCol = urlCol >= 0 ? urlCol : similarUrlCol >= 0 ? similarUrlCol : 5;
+  const fallbackCol = headers.indexOf("発送先url");
+  const targetName = normalize(target);
+  const matches = [];
 
-  let urlColIndex = -1;
-  for (let c = 0; c < header.length; c++) {
-    const h = String(header[c] || "").replace(/[\s\u3000]/g, "");
-    if (h === "発送シート") {
-      urlColIndex = c;
-      break;
+  values.slice(1).forEach((row, index) => {
+    const aliases = String(row[aliasCol] || "").split(/[\\￥＼]+/).map(normalize);
+    if (normalize(row[shopCol]) === targetName || aliases.includes(targetName)) {
+      matches.push(index + 2);
+    }
+  });
+
+  if (!matches.length) return { issue: "店舗マスタに一致する店名がありません" };
+  if (matches.length > 1) {
+    return { issue: "店舗マスタで店名が重複しています（" + matches.join("、") + "行目）" };
+  }
+
+  const rowNumber = matches[0];
+  const row = values[rowNumber - 1];
+  let shopSheetUrl = extractUrlFromCell(master.getRange(rowNumber, shippingCol + 1));
+  if (!shopSheetUrl && fallbackCol >= 0) {
+    const fallback = String(row[fallbackCol] || "").trim();
+    if (/^https:\/\/docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/[\w-]+(?:[/?#]|$)/i.test(fallback)) {
+      shopSheetUrl = fallback;
     }
   }
-  if (urlColIndex === -1) {
-    for (let c = 0; c < header.length; c++) {
-      const h = String(header[c] || "").replace(/[\s\u3000]/g, "");
-      if (h.includes("発送シート")) {
-        urlColIndex = c;
-        break;
-      }
-    }
-  }
-  if (urlColIndex === -1) urlColIndex = 5; // デフォルト F列（0始まりで5）
 
-  const brandColIndex = 9; // J列（0始まりで9）
-  const normalize = s => String(s || "").replace(/[\s\u3000]/g, "").toLowerCase();
-  const targetNorm = normalize(target);
-
-  for (let i = 1; i < values.length; i++) {
-    const rawBrands = String(values[i][brandColIndex] || "").trim();
-    if (!rawBrands) continue;
-
-    // "\" / "\\" / "￥" / "＼" で分割して比較
-    const tokens = rawBrands.split(/[\\￥＼]+/).map(s => s.trim()).filter(Boolean);
-    const isMatched = tokens.some(t => normalize(t) === targetNorm);
-
-    if (isMatched) {
-      const shopSheetUrl = extractUrlFromCell(masterSheet.getRange(i + 1, urlColIndex + 1));
-      const rawGroup = String(values[i][1] || "").trim(); // B列: 依頼グループ
-      const notifyGroupId = /^[CR][0-9a-f]{32}$/i.test(rawGroup) ? rawGroup : "";
-      return {
-        shopName: target,
-        sheetShopName: String(values[i][0] || "").trim(),
-        shopSheetUrl: shopSheetUrl,
-        notifyGroupId: notifyGroupId
-      };
-    }
-  }
-  return null;
+  const rawGroup = String(row[1] || "").trim();
+  return {
+    shopName: target,
+    sheetShopName: String(row[shopCol] || "").trim(),
+    shopSheetUrl,
+    notifyGroupId: /^[CR][0-9a-f]{32}$/i.test(rawGroup) ? rawGroup : "",
+    issue: shopSheetUrl ? "" : "店舗マスタ" + rowNumber + "行目の「発送シート」からURLを取得できません"
+  };
 }
 
 /**
@@ -1464,8 +1452,9 @@ function approveSelectedRow() {
       skipped.push(rowIndex + "行目　" + reason);
       continue;
     }
-    if (!resolveShopInfoByName(ss, brand)?.shopSheetUrl) {
-      skipped.push(label + "（発送シート未登録）");
+    const shopInfo = resolveShopInfoByName(ss, brand);
+    if (!shopInfo.shopSheetUrl) {
+      skipped.push(label + "（" + shopInfo.issue + "）");
       continue;
     }
 
