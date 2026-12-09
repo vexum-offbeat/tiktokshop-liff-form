@@ -483,7 +483,12 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
       if (!shopWriteRes || !shopWriteRes.success) {
         const errMsg = shopWriteRes?.pendingStatus || "《要対応》店舗シート書き込み失敗（権限/URL確認）";
         groupItems.forEach(it => updatePendingStatus(pendingSheet, columns.status, it.row.rowIndex, errMsg));
-        failedMessages.push("[" + shopName + "] " + (shopWriteRes ? shopWriteRes.error : "書き込み失敗"));
+        const productNames = products.map(product => product.name || "商品名未入力");
+        failedMessages.push([
+          "【" + shopName + "】",
+          productNames.join("、"),
+          shopWriteRes ? shopWriteRes.error : "書き込み失敗"
+        ].join("\n"));
         return;
       }
 
@@ -501,22 +506,32 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
         updatePendingStatus(pendingSheet, columns.status, idx, "転記済");
       });
 
-      resultsSummary.push("[" + shopName + "] " + shopWriteRes.rowText);
+      const writtenProducts = products.map((product, index) =>
+        (shopWriteRes.startRow + index) + "行目　" + (product.name || "商品名未入力")
+      );
+      resultsSummary.push([
+        "【" + shopName + "】",
+        "ファイル　" + shopWriteRes.spreadsheetTitle,
+        "タブ　" + shopWriteRes.sheetTitle,
+        ...writtenProducts,
+        "記入項目　" + shopWriteRes.writtenHeaders.join("、")
+      ].join("\n"));
       Logger.log("executeApproval: " + requestId + " / brand: " + shopName + " / shop: " + shopWriteRes.rowText + " / remind: " + reminderDateStr);
     });
 
     if (failedMessages.length > 0) {
       return {
         success: false,
-        message: "一部の店舗シートへの書き込みに失敗しました。\n" +
-                 failedMessages.join("\n") +
-                 (resultsSummary.length > 0 ? "\n\n成功分:\n" + resultsSummary.join("\n") : "")
+        message: "発送シートに書き込めなかった商品があります。\n\n" +
+                 failedMessages.join("\n\n") +
+                 (resultsSummary.length > 0 ? "\n\n転記できた内容\n" + resultsSummary.join("\n\n") : "")
       };
     }
 
     return {
       success: true,
-      message: "✅ 転記・通知が完了しました！\n" + resultsSummary.join("\n") + "\n住所: " + formatDeliveryAddress_(destination)
+      message: "発送シートへの転記が完了しました。\n\n" + resultsSummary.join("\n\n") +
+               "\n\nお届け先　" + formatDeliveryAddress_(destination)
     };
 
   } finally {
@@ -1257,6 +1272,18 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       if (cols.detailCol  !== -1) row[cols.detailCol]  = p.details       || "-";
       return row.map(sheetLiteral_);
     });
+    const writtenHeaders = headers.filter((header, column) =>
+      outputRows.some(row => row[column] !== "" && row[column] !== "-")
+    );
+    if (!writtenHeaders.length) {
+      return {
+        success: false,
+        error: "発送シートの見出しに対応する転記データがありません。",
+        pendingStatus: "《要対応》転記できる項目なし"
+      };
+    }
+    const spreadsheetTitle = shopSS.getName();
+    const sheetTitle = targetSheet.getName();
     const outputEnd = startRow + outputRows.length - 1;
     if (outputEnd > targetSheet.getMaxRows()) {
       targetSheet.insertRowsAfter(targetSheet.getMaxRows(), outputEnd - targetSheet.getMaxRows());
@@ -1266,19 +1293,18 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
     }
     targetSheet.getRange(startRow, 1, outputRows.length, outputRows[0].length).setValues(outputRows);
 
-    const endRow = targetSheet.getLastRow();
     // 転記先の列が元々yyyy/MM/dd形式等にフォーマットされていても「10/10」形式で表示されるようにする
     const writtenDateCol = cols.dateCol;
-    if (writtenDateCol !== -1 && endRow >= startRow) {
+    if (writtenDateCol !== -1) {
       try {
-        targetSheet.getRange(startRow, writtenDateCol + 1, endRow - startRow + 1, 1).setNumberFormat("M/d");
+        targetSheet.getRange(startRow, writtenDateCol + 1, outputRows.length, 1).setNumberFormat("M/d");
       } catch (fmtErr) {
         Logger.log("setNumberFormat M/d skip: " + fmtErr.toString());
       }
     }
 
-    const rowText = startRow === endRow ? startRow + "行目" : startRow + "〜" + endRow + "行目";
-    return { success: true, rowText, sheetTitle: targetSheet.getName() };
+    const rowText = startRow === outputEnd ? startRow + "行目" : startRow + "〜" + outputEnd + "行目";
+    return { success: true, rowText, spreadsheetTitle, sheetTitle, startRow, writtenHeaders };
 
   } catch (err) {
     Logger.log("Shop sheet error: " + err.toString());
