@@ -360,7 +360,7 @@ function migratePendingColumns() {
  * @param {{address: string, postalCode?: string, phone?: string}|string} selectedAddress 確定した発送先
  * @returns {{ success: boolean, message: string }}
  */
-function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
+function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedRows) {
   const cfg  = getConfig();
   const destination = typeof selectedAddress === "string" ? { address: selectedAddress } : selectedAddress || {};
   const lock = LockService.getScriptLock();
@@ -373,14 +373,20 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
     const columns = layout.columns;
     const allData = pendingSheet.getDataRange().getValues();
 
-    // 同じ管理番号の行を収集（未転記のみ）
+    // メニューからの承認は、確認画面を表示した時点の選択行に限定する。
+    const selection = selectedRows && new Map(selectedRows.map(row => [row.rowIndex, row.key]));
     const targetRows = [];
     for (let i = 1; i < allData.length; i++) {
       const rowId = String(allData[i][columns.reqId - 1]  || "");
       const st    = String(allData[i][columns.status - 1] || "");
-      if (rowId === requestId && st !== "転記済" && st !== "処理中...") {
+      const isSelected = !selection || selection.get(i + 1) === approvalRowKey_(allData[i], columns);
+      if (rowId === requestId && isSelected && st !== "転記済" && st !== "処理中...") {
         targetRows.push({ rowIndex: i + 1, rowData: allData[i] });
       }
+    }
+
+    if (selection && targetRows.length !== selection.size) {
+      return { success: false, message: "確認画面を表示した後で、選択行が移動・更新されました。対象を選び直してください。" };
     }
 
     if (targetRows.length === 0) {
@@ -1390,102 +1396,115 @@ function onOpen() {
 // メニューから承認する（住所1件 or 複数で分岐）
 // =============================================
 
-/**
- * 「発送システム」→「選択行を承認する」から呼ばれる。
- * 承認待ちシートで選択中の行を対象に住所を検索し、
- * 1件なら確認ダイアログ → そのまま処理。
- * 複数件なら住所選択ポップアップを表示。
- */
 function approveSelectedRow() {
-  const ui  = SpreadsheetApp.getUi();
-  const ss  = getSpreadsheet();
+  const ui = SpreadsheetApp.getUi();
+  const ss = getSpreadsheet();
   const cfg = getConfig();
-
-  // ① 承認待ちシートが開かれているか確認
-  const activeSheet = SpreadsheetApp.getActiveSheet();
-  if (activeSheet.getName() !== cfg.SHEET_NAME_PENDING) {
-    ui.alert("エラー", "承認待ちシートを開いた状態で実行してください。", ui.ButtonSet.OK);
+  const sheet = SpreadsheetApp.getActiveSheet();
+  if (!sheet || sheet.getName() !== cfg.SHEET_NAME_PENDING || sheet.getParent().getId() !== ss.getId()) {
+    ui.alert("エラー", "管理用の承認待ちシートで、承認する商品の行を選択してください。", ui.ButtonSet.OK);
     return;
   }
 
-  // ② 選択行のバリデーション
-  const row = SpreadsheetApp.getActiveRange().getRow();
-  if (row <= 1) {
-    ui.alert("エラー", "ヘッダー行は承認できません。データ行を選択してください。", ui.ButtonSet.OK);
+  const ranges = SpreadsheetApp.getActiveRangeList()?.getRanges() || [];
+  const values = sheet.getDataRange().getValues();
+  const selected = new Set();
+  for (const range of ranges) {
+    for (let row = Math.max(2, range.getRow()); row <= Math.min(values.length, range.getLastRow()); row++) {
+      selected.add(row);
+    }
+  }
+  if (!selected.size) {
+    ui.alert("確認", "承認する商品の行にあるセルを選択してください。", ui.ButtonSet.OK);
     return;
   }
 
-  const columns = readPendingLayout_(activeSheet).columns;
-  const rowData = activeSheet.getRange(row, 1, 1, Math.max(columns.reqId, columns.status)).getValues()[0];
-  const requestId = String(rowData[columns.reqId    - 1] || "");
-  const brandName = String(rowData[columns.shopName - 1] || "").trim();
-  const status    = String(rowData[columns.status   - 1] || "");
-  const creatorId = String(rowData[columns.creatorId - 1] || "");
-  const realName  = String(rowData[columns.realName  - 1] || "");
-  const addrCheck = String(rowData[columns.addrCheck - 1] || "");
+  const { columns } = readPendingLayout_(sheet);
+  const requests = new Map();
+  const skipped = [];
+  for (const rowIndex of [...selected].sort((a, b) => a - b)) {
+    const row = values[rowIndex - 1];
+    const requestId = String(row[columns.reqId - 1] || "");
+    const status = row[columns.status - 1];
+    const brand = String(row[columns.shopName - 1] || "").trim();
+    const product = String(row[columns.prodName - 1] || "商品名未入力");
+    const label = rowIndex + "行目　" + brand + " / " + product;
+    if (!requestId || status === "転記済" || status === "処理中...") {
+      const reason = !requestId ? "管理番号が空欄" : status;
+      skipped.push(rowIndex + "行目　" + reason);
+      continue;
+    }
+    if (!resolveShopInfoByName(ss, brand)?.shopSheetUrl) {
+      skipped.push(label + "（発送シート未登録）");
+      continue;
+    }
 
-  if (!requestId) {
-    ui.alert("エラー", "この行にはデータがありません。", ui.ButtonSet.OK);
-    return;
-  }
-  if (status === "転記済") {
-    ui.alert("確認", "この行はすでに転記済みです。", ui.ButtonSet.OK);
-    return;
-  }
-  if (status === "処理中...") {
-    ui.alert("確認", "この行は現在処理中です。しばらく待ってから再試行してください。", ui.ButtonSet.OK);
-    return;
-  }
-
-  // ③ 「店舗発送依頼先情報」タブのJ列→F列（発送シート）から転記先が解決できるか事前確認
-  const previewShop = resolveShopInfoByName(ss, brandName);
-  if (!previewShop || !previewShop.shopSheetUrl) {
-    ui.alert(
-      "発送シートが見つかりません",
-      "ブランド「" + (brandName || "未入力") + "」に対応する発送シートリンクが見つかりませんでした。\n\n" +
-      "「" + cfg.SHEET_NAME_SHOP_MASTER + "」タブのJ列（ブランド名）とF列（発送シート）のリンクを確認してください。",
-      ui.ButtonSet.OK
-    );
-    return;
-  }
-
-  // ④ 住所シートを検索
-  const addressConfirmed = addrCheck.includes("変更なし");
-  const addressResult    = lookupAddress(ss, creatorId, realName, addressConfirmed);
-
-  if (!addressResult.isFound) {
-    ui.alert("住所が見つかりません", addressResult.address + "\n\n住所シートを確認するか、個別チャットで住所を取得してください。", ui.ButtonSet.OK);
-    return;
+    const creatorId = row[columns.creatorId - 1];
+    const realName = row[columns.realName - 1];
+    const addressConfirmed = String(row[columns.addrCheck - 1] || "").includes("変更なし");
+    const destinationKey = JSON.stringify([requestId, creatorId, realName, addressConfirmed]);
+    let request = requests.get(destinationKey);
+    if (!request) {
+      request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed) };
+      requests.set(destinationKey, request);
+    }
+    request.rows.push({ rowIndex, key: approvalRowKey_(row, columns) });
+    request.labels.push(label);
   }
 
-  // ⑤-A 住所が1件 → 確認ダイアログを出してそのまま処理
-  if (!addressResult.multiple) {
-    const shopLabel = previewShop.sheetShopName
-      ? brandName + "（発送先: " + previewShop.sheetShopName + "）"
-      : brandName;
-    const ans = ui.alert(
-      "承認の確認",
-      "以下の内容で転記・LINE通知を行います。よろしいですか？\n\n" +
-      "■ ブランド: " + shopLabel + "\n" +
-      "■ お届け先: " + formatDeliveryAddress_(addressResult),
-      ui.ButtonSet.YES_NO
-    );
-    if (ans !== ui.Button.YES) return;
-
-    const result = executeApproval(ss, activeSheet, requestId, addressResult);
-    ui.alert(result.success ? "✅ 完了" : "❌ エラー", result.message, ui.ButtonSet.OK);
+  const ready = [];
+  for (const { requestId, rows, labels, address } of requests.values()) {
+    if (address.isFound) {
+      ready.push({ requestId, rows, labels, candidates: address.multiple ? address.candidates : [address] });
+    } else {
+      skipped.push(labels.join("、") + "（" + address.address + "）");
+    }
+  }
+  const skippedMessage = skipped.length ? "\n\n今回の承認対象外\n" + skipped.join("\n") : "";
+  if (!ready.length) {
+    ui.alert("確認", "承認できる行がありません。" + skippedMessage, ui.ButtonSet.OK);
+    return;
+  }
+  if (ready.some(request => request.candidates.length > 1)) {
+    showBatchAddressDialog_(ready, skippedMessage);
     return;
   }
 
-  // ⑤-B 住所が複数 → 選択ポップアップを表示
-  showAddressPickerDialog(requestId, addressResult.candidates);
+  const preview = ready.map(request =>
+    request.labels.join("\n") + "\nお届け先　" + formatDeliveryAddress_(request.candidates[0])
+  ).join("\n\n");
+  const answer = ui.alert("選択行の承認", preview + skippedMessage, ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+  const jobs = ready.map(({ requestId, rows, candidates }) => ({ requestId, rows, destination: candidates[0] }));
+  const result = executeSelectedApprovals_(ss, sheet, jobs);
+  ui.alert(result.success ? "✅ 完了" : "❌ 要確認", result.message + skippedMessage, ui.ButtonSet.OK);
 }
 
-// =============================================
-// 住所選択ポップアップ（複数候補ヒット時）
-// =============================================
+function approvalRowKey_(row, columns) {
+  return JSON.stringify(["reqId", "recvAt", "shopName", "creatorId", "realName", "addrCheck",
+    "prodName", "prodUrl", "prodVar", "prodDetail", "groupId"].map(key => String(row[columns[key] - 1] ?? "")));
+}
 
-/** HTMLエスケープ用ヘルパー */
+function executeSelectedApprovals_(ss, sheet, jobs) {
+  const results = jobs.map(job => {
+    if (!Array.isArray(job.rows) || !job.rows.length || !job.destination?.address) {
+      return { success: false, message: "承認行またはお届け先を確認してください。" };
+    }
+    return executeApproval(ss, sheet, job.requestId, job.destination, job.rows);
+  });
+  return { success: results.every(result => result.success), message: results.map(result => result.message).join("\n\n") };
+}
+
+function doSelectedApprovals(jobs) {
+  const ss = getSpreadsheet();
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(getConfig().SHEET_NAME_PENDING);
+  if (!active || active.getId() !== ss.getId() || !sheet) {
+    return { success: false, message: "管理用の承認待ちシートから承認してください。" };
+  }
+  return executeSelectedApprovals_(ss, sheet, jobs);
+}
+
 function htmlEscape(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
@@ -1494,70 +1513,44 @@ function htmlEscape(str) {
     .replace(/"/g, "&quot;");
 }
 
-/**
- * 住所候補をラジオボタンで選ばせるモーダルダイアログを表示する。
- * 選択後にダイアログ内のJSが google.script.run.doFinalApproval() を呼ぶ。
- */
-function showAddressPickerDialog(requestId, candidates) {
-  // 候補データをHTMLに直接埋め込む（ScriptPropertiesなし）
-  const candidatesJson = JSON.stringify(candidates).replace(/</g, "\\u003c");
-  const requestIdJson = JSON.stringify(requestId).replace(/</g, "\\u003c");
-
-  const optionsHtml = candidates.map((c, i) =>
-    '<label style="display:block;margin:10px 0;cursor:pointer;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;" ' +
-    'onmouseover="this.style.background=\'#eff6ff\'" onmouseout="this.style.background=\'#fff\'">' +
-    '<input type="radio" name="addr" value="' + i + '" style="margin-right:8px;">' +
-    '<strong style="font-size:13px;">' + htmlEscape(c.label) + '</strong><br>' +
-    '<span style="color:#555;font-size:12px;padding-left:20px;display:block;margin-top:2px;">' + htmlEscape(formatDeliveryAddress_(c)) + '</span>' +
-    '</label>'
-  ).join("");
+function showBatchAddressDialog_(requests, skippedMessage) {
+  const requestsJson = JSON.stringify(requests).replace(/</g, "\\u003c");
+  const sections = requests.map((request, index) => {
+    const labels = request.labels.map(htmlEscape).join("<br>");
+    const choices = request.candidates.map((candidate, position) =>
+      '<option value="' + position + '">' +
+        htmlEscape((candidate.label ? candidate.label + "　" : "") + formatDeliveryAddress_(candidate)) + '</option>'
+    ).join("");
+    const address = request.candidates.length === 1
+      ? '<p>お届け先　' + htmlEscape(formatDeliveryAddress_(request.candidates[0])) + '</p>'
+      : '<label>お届け先 <select id="address-' + index + '" required><option value="">住所を選択</option>' + choices + '</select></label>';
+    return '<fieldset><legend>' + labels + '</legend>' + address + '</fieldset>';
+  }).join("");
 
   const html = HtmlService.createHtmlOutput(
-    '<!DOCTYPE html><html><head><meta charset="UTF-8">' +
-    '<style>' +
-    'body{font-family:-apple-system,sans-serif;font-size:14px;padding:16px;margin:0;color:#1e293b;}' +
-    'h3{margin:0 0 8px;font-size:15px;color:#1e3a8a;}' +
-    'p{margin:0 0 12px;color:#475569;font-size:13px;}' +
-    '.btns{margin-top:16px;display:flex;gap:8px;}' +
-    'button{padding:9px 20px;border-radius:8px;border:none;cursor:pointer;font-size:14px;font-weight:600;}' +
-    '.ok{background:#1d4ed8;color:#fff;} .ok:hover{background:#1e40af;}' +
-    '.cancel{background:#e2e8f0;color:#334155;} .cancel:hover{background:#cbd5e1;}' +
-    '</style></head><body>' +
-    '<h3>🏠 発送先の住所を選択してください</h3>' +
-    '<p>この申請者の住所が' + candidates.length + '件登録されています。<br>どちらに発送しますか？</p>' +
-    '<div id="opts">' + optionsHtml + '</div>' +
-    '<div class="btns">' +
-    '<button class="ok" onclick="submit()">この住所で承認する</button>' +
-    '<button class="cancel" onclick="google.script.host.close()">キャンセル</button>' +
-    '</div>' +
-    '<p id="msg" style="color:#ef4444;font-size:12px;margin-top:8px;"></p>' +
-    '<script>' +
-    'var CANDIDATES = ' + candidatesJson + ';' +
-    'function submit() {' +
-    '  var sel = document.querySelector("input[name=addr]:checked");' +
-    '  if (!sel) { document.getElementById("msg").textContent = "住所を選択してください。"; return; }' +
-    '  var idx = parseInt(sel.value);' +
-    '  var destination = CANDIDATES[idx];' +
-    '  document.querySelectorAll("button").forEach(function(b){b.disabled=true;});' +
-    '  document.getElementById("msg").style.color = "#64748b";' +
-    '  document.getElementById("msg").textContent = "処理中...";' +
-    '  google.script.run' +
-    '    .withSuccessHandler(function(res){' +
-    '      alert(res.message);' +
-    '      google.script.host.close();' +
-    '    })' +
-    '    .withFailureHandler(function(e){' +
-    '      alert("エラー: " + e.message);' +
-    '      document.querySelectorAll("button").forEach(function(b){b.disabled=false;});' +
-    '      document.getElementById("msg").textContent = "";' +
-    '    })' +
-    '    .doFinalApproval(' + requestIdJson + ', destination);' +
-    '}' +
-    '<\/script>' +
-    '</body></html>'
-  ).setWidth(500).setHeight(360);
-
-  SpreadsheetApp.getUi().showModalDialog(html, "住所を選択して承認");
+    '<!DOCTYPE html><html><head><meta charset="UTF-8"><style>' +
+    'body{font:14px sans-serif;padding:12px;color:#1e293b}fieldset{margin:0 0 12px;border:1px solid #cbd5e1}' +
+    'select{max-width:100%;padding:4px}button{margin-right:8px;padding:6px 10px}p{white-space:pre-wrap}' +
+    '</style></head><body><h3>お届け先を確認して選択行を承認</h3>' +
+    '<form onsubmit="submitApproval(event)">' + sections + '<p>' + htmlEscape(skippedMessage.trim()) + '</p>' +
+    '<button type="submit">表示した商品を承認する</button>' +
+    '<button type="button" onclick="google.script.host.close()">キャンセル</button>' +
+    '<p id="message" role="status"></p></form><script>' +
+    'const requests = ' + requestsJson + ';' +
+    'const skipped = ' + JSON.stringify(skippedMessage).replace(/</g, "\\u003c") + ';' +
+    'function submitApproval(event) {' +
+    '  event.preventDefault();' +
+    '  const buttons = document.querySelectorAll("button");' +
+    '  buttons.forEach(button => button.disabled = true);' +
+    '  document.getElementById("message").textContent = "処理中…";' +
+    '  const jobs = requests.map((request,index) => ({requestId:request.requestId,rows:request.rows,' +
+    '    destination:request.candidates[Number(document.getElementById("address-" + index)?.value ?? 0)]}));' +
+    '  google.script.run.withSuccessHandler(result => { alert(result.message + skipped); google.script.host.close(); })' +
+    '    .withFailureHandler(error => { document.getElementById("message").textContent=error.message;' +
+    '      buttons.forEach(button => button.disabled=false); }).doSelectedApprovals(jobs);' +
+    '}' + '</script></body></html>'
+  ).setWidth(670).setHeight(440);
+  SpreadsheetApp.getUi().showModalDialog(html, "選択行の承認");
 }
 
 /**
