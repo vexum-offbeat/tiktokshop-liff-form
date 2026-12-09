@@ -13,10 +13,8 @@
 // LIFF_ID                 LINE DevelopersのLIFF ID         （必須）
 // AFFILIATE_URL           アフィリエイトリンク              （任意）
 // SHEET_NAME_PENDING      承認待ちシートのタブ名            承認待ちシート
-// SHEET_NAME_CREATOR_DB   クリエイターDBのタブ名            クリエイターDB
 // SHEET_NAME_ADDRESS      住所一覧シートのタブ名            クリエイター・代理店サンプルリスト
 // SHEET_NAME_SHOP_MASTER  店舗マスタのタブ名               店舗発送依頼先情報
-// APPROVAL_COL            承認チェックボックスの列番号      13（M列）
 // REMINDER_DAYS           承認から初回リマインドまでの日数  5
 // AFFILIATE_REMINDER_INTERVAL_DAYS  2回目以降の間隔（日）    7
 // AFFILIATE_REMINDER_MAX_SENDS      初回を含む送信上限       3
@@ -28,11 +26,9 @@ function getConfig() {
     SPREADSHEET_ID:            props.getProperty("SPREADSHEET_ID")         || "10v-c76tg20i5sSzIM6T7-QQ7kTNLPiNOZhvF0A8NDVg",
     LINE_CHANNEL_ACCESS_TOKEN: props.getProperty("LINE_CHANNEL_TOKEN")     || "",
     SHEET_NAME_PENDING:        props.getProperty("SHEET_NAME_PENDING")     || "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
-    SHEET_NAME_CREATOR_DB:     props.getProperty("SHEET_NAME_CREATOR_DB")  || "\u30af\u30ea\u30a8\u30a4\u30bf\u30fcDB",
     SHEET_NAME_ADDRESS:        props.getProperty("SHEET_NAME_ADDRESS")     || "\u30af\u30ea\u30a8\u30a4\u30bf\u30fc\u30fb\u4ee3\u7406\u5e97\u30b5\u30f3\u30d7\u30eb\u30ea\u30b9\u30c8",
     SHEET_NAME_SHOP_MASTER:    props.getProperty("SHEET_NAME_SHOP_MASTER") || "\u5e97\u8217\u767a\u9001\u4f9d\u983c\u5148\u60c5\u5831",
     AFFILIATE_INFO_TEXT:       props.getProperty("AFFILIATE_URL")          || "",
-    APPROVAL_COL:              Number(props.getProperty("APPROVAL_COL"))   || 13,
     REMINDER_DAYS:             positiveReminderSetting_(props.getProperty("REMINDER_DAYS"), 5),
     AFFILIATE_REMINDER_INTERVAL_DAYS: positiveReminderSetting_(props.getProperty("AFFILIATE_REMINDER_INTERVAL_DAYS"), 7),
     AFFILIATE_REMINDER_MAX_SENDS: positiveReminderSetting_(props.getProperty("AFFILIATE_REMINDER_MAX_SENDS"), 3)
@@ -54,10 +50,8 @@ function initializeScriptProperties() {
     "LIFF_ID":               "",
     "AFFILIATE_URL":         "",
     "SHEET_NAME_PENDING":    "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
-    "SHEET_NAME_CREATOR_DB": "\u30af\u30ea\u30a8\u30a4\u30bf\u30fcDB",
     "SHEET_NAME_ADDRESS":    "\u30af\u30ea\u30a8\u30a4\u30bf\u30fc\u30fb\u4ee3\u7406\u5e97\u30b5\u30f3\u30d7\u30eb\u30ea\u30b9\u30c8",
     "SHEET_NAME_SHOP_MASTER":"\u5e97\u8217\u767a\u9001\u4f9d\u983c\u5148\u60c5\u5831",
-    "APPROVAL_COL":          "13",
     "REMINDER_DAYS":         "5",
     "AFFILIATE_REMINDER_INTERVAL_DAYS": "7",
     "AFFILIATE_REMINDER_MAX_SENDS": "3"
@@ -225,14 +219,13 @@ function processRequestData(data) {
     data.products = submittedProducts.map(product => {
       const suppliedUrl = String(product.url || "").trim();
       if (!resolvedLinks.has(suppliedUrl)) resolvedLinks.set(suppliedUrl, resolveTikTokProductLink_(suppliedUrl));
-      return { ...product, ...resolvedLinks.get(suppliedUrl), suppliedUrl };
+      return { ...product, ...resolvedLinks.get(suppliedUrl) };
     });
 
     const pendingLock = LockService.getScriptLock();
     pendingLock.waitLock(10000);
     try {
       appendPendingRecords(ss, data);
-      appendCreatorDB(ss, data);
       SpreadsheetApp.flush();
     } finally {
       pendingLock.releaseLock();
@@ -277,27 +270,89 @@ function onApprovalEdit(e) {
   // 旧チェックボックストリガー方式は廃止。何もしない。
 }
 
-/**
- * 承認待ちシートの列定義（1始まり）
- * A=1  B=2  C=3  D=4  E=5  F=6  G=7  H=8  I=9  J=10
- * K=11 L=12 M=13 N=14 O=15 P=16 Q=17 R=18
- *
- * A: 受付日時       B: 管理番号       C: 店舗名         D: クリエイターID  E: 氏名
- * F: 住所確認       G: 商品名         H: 商品リンク     I: 希望バリエ     J: 商品詳細
- * K: LINE_USER_ID  L: LINE_GROUP_ID  M: ✅承認         N: 承認日時       O: ステータス
- * P: 発送シートURL  Q: 次回リマインド予定日  R: リマインド状態
- * S: アフィリエイトリンク（社内用） T: リマインド送信回数 U: LINE送信試行
- */
-var PENDING_COL = {
-  recvAt:1, reqId:2, shopName:3, creatorId:4, realName:5, addrCheck:6,
-  prodName:7, prodUrl:8, prodVar:9, prodDetail:10,
-  userId:11, groupId:12, approval:13, approvedAt:14, status:15,
-  shopUrl:16, remindDate:17, remindSent:18, affiliateUrl:19, remindCount:20, remindAttempt:21
+// 受付日時、確認項目、承認、処理結果、内部管理項目の順。値は見出しと列幅。
+const PENDING_FIELDS = {
+  recvAt: ["受付日時", 140],
+  shopName: ["店舗名", 130],
+  creatorId: ["クリエイターID", 130],
+  realName: ["氏名", 110],
+  addrCheck: ["住所確認", 100],
+  prodName: ["商品名", 190],
+  prodUrl: ["商品リンク", 160],
+  prodVar: ["希望バリエーション", 130],
+  prodDetail: ["商品詳細・ご要望", 180],
+  approval: ["✅承認", 70],
+  status: ["ステータス", 110],
+  approvedAt: ["承認日時", 140],
+  shopUrl: ["発送シートURL", 150],
+  remindDate: ["次回リマインド予定日", 120],
+  remindSent: ["リマインド状態", 140],
+  affiliateUrl: ["アフィリエイトリンク（社内用）", 240],
+  remindCount: ["リマインド送信回数", 140],
+  remindAttempt: ["LINE送信試行", 120],
+  userId: ["LINE_USER_ID", 100],
+  groupId: ["LINE_GROUP_ID", 100],
+  reqId: ["管理番号", 190]
 };
+const PENDING_ORDER = Object.keys(PENDING_FIELDS);
+const LEGACY_PENDING_ORDER = [
+  "recvAt", "reqId", "shopName", "creatorId", "realName", "addrCheck", "prodName",
+  "prodUrl", "prodVar", "prodDetail", "userId", "groupId", "approval", "approvedAt",
+  "status", "shopUrl", "remindDate", "remindSent", "affiliateUrl", "remindCount", "remindAttempt"
+];
+const PENDING_FIELDS_BY_HEADER = new Map(PENDING_ORDER.map(key => [PENDING_FIELDS[key][0], key]));
+
+function readPendingLayout_(sheet, allowPartialMigration = false) {
+  const width = PENDING_ORDER.length;
+  const values = sheet.getRange(1, 1, 1, Math.min(width, sheet.getMaxColumns())).getValues()[0];
+  const headers = Array.from({ length: width }, (_, index) => String(values[index] ?? "").trim());
+  const keys = headers.map(header => PENDING_FIELDS_BY_HEADER.get(header));
+  let order = [LEGACY_PENDING_ORDER, PENDING_ORDER].find(candidate =>
+    headers.every((header, index) => !header || keys[index] === candidate[index])
+  );
+  if (!order && allowPartialMigration && keys.every(Boolean) && new Set(keys).size === width) {
+    order = keys;
+  }
+  if (!order) {
+    throw new Error("承認待ちシートの見出しが想定と異なります。既存の列を確認してください。");
+  }
+  return { order, headers, columns: Object.fromEntries(order.map((key, index) => [key, index + 1])) };
+}
+
+function ensurePendingHeaders_(sheet, order, headers = []) {
+  const existing = sheet.getMaxColumns();
+  if (existing < order.length) sheet.insertColumnsAfter(existing, order.length - existing);
+  if (order.some((key, index) => !headers[index])) {
+    sheet.getRange(1, 1, 1, order.length).setValues([order.map(key => PENDING_FIELDS[key][0])]);
+  }
+}
+
+/** 公開中の受付を更新した後に実行する、既存シートの列移行。 */
+function migratePendingColumns() {
+  const sheet = getSpreadsheet().getSheetByName(getConfig().SHEET_NAME_PENDING);
+  if (!sheet) throw new Error("承認待ちシートが見つかりません。");
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const layout = readPendingLayout_(sheet, true);
+    ensurePendingHeaders_(sheet, layout.order, layout.headers);
+    const currentOrder = layout.order.slice();
+    PENDING_ORDER.forEach((key, index) => {
+      const source = currentOrder.indexOf(key);
+      if (source === index) return;
+      sheet.moveColumns(sheet.getRange(1, source + 1), index + 1);
+      currentOrder.splice(source, 1);
+      currentOrder.splice(index, 0, key);
+    });
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+}
 
 /**
  * 承認処理の本体。住所が確定した後に呼ばれる。
- * 各行のC列（ブランド名）をもとに「店舗発送依頼先情報」タブのJ列を検索し、
+ * 各行のブランド名をもとに「店舗発送依頼先情報」タブのJ列を検索し、
  * F列（「発送シート」列）のURLを取得して外部スプレッドシートへ転記する。
  * @param {Spreadsheet} ss
  * @param {Sheet} pendingSheet
@@ -312,13 +367,16 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
   catch (e) { return { success: false, message: "ロック取得に失敗しました。もう一度試してください。" }; }
 
   try {
+    const layout = readPendingLayout_(pendingSheet);
+    ensurePendingHeaders_(pendingSheet, layout.order, layout.headers);
+    const columns = layout.columns;
     const allData = pendingSheet.getDataRange().getValues();
 
     // 同じ管理番号の行を収集（未転記のみ）
     const targetRows = [];
     for (let i = 1; i < allData.length; i++) {
-      const rowId = String(allData[i][PENDING_COL.reqId - 1]  || "");
-      const st    = String(allData[i][PENDING_COL.status - 1] || "");
+      const rowId = String(allData[i][columns.reqId - 1]  || "");
+      const st    = String(allData[i][columns.status - 1] || "");
       if (rowId === requestId && st !== "転記済" && st !== "処理中...") {
         targetRows.push({ rowIndex: i + 1, rowData: allData[i] });
       }
@@ -328,11 +386,10 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
       return { success: false, message: "対象行が見つかりません（すでに転記済みの可能性があります）。" };
     }
 
-    ensurePendingLinkColumns_(pendingSheet);
     const unresolvedRows = [];
     targetRows.forEach(row => {
-      const suppliedUrl = String(row.rowData[PENDING_COL.prodUrl - 1] || "").trim();
-      const storedAffiliate = affiliateTikTokUrl_(row.rowData[PENDING_COL.affiliateUrl - 1]);
+      const suppliedUrl = String(row.rowData[columns.prodUrl - 1] || "").trim();
+      const storedAffiliate = affiliateTikTokUrl_(row.rowData[columns.affiliateUrl - 1]);
       const existingProductUrl = canonicalTikTokProductUrl_(suppliedUrl);
       const resolved = existingProductUrl
         ? { url: existingProductUrl, affiliateUrl: storedAffiliate }
@@ -340,24 +397,24 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
 
       row.productUrl = resolved.url;
       if (resolved.affiliateUrl && resolved.affiliateUrl !== storedAffiliate) {
-        pendingSheet.getRange(row.rowIndex, PENDING_COL.affiliateUrl).setValue(resolved.affiliateUrl);
+        pendingSheet.getRange(row.rowIndex, columns.affiliateUrl).setValue(resolved.affiliateUrl);
       }
       if (resolved.url || affiliateTikTokUrl_(suppliedUrl)) {
-        pendingSheet.getRange(row.rowIndex, PENDING_COL.prodUrl).setValue(resolved.url);
+        pendingSheet.getRange(row.rowIndex, columns.prodUrl).setValue(resolved.url);
       }
       if (!row.productUrl) {
-        updatePendingStatus(pendingSheet, row.rowIndex, "《要対応》商品リンク要確認");
+        updatePendingStatus(pendingSheet, columns.status, row.rowIndex, "《要対応》商品リンク要確認");
         unresolvedRows.push(row.rowIndex);
       }
     });
     if (unresolvedRows.length) {
-      return { success: false, message: "商品リンクを確認できないため転記を保留しました。承認待ちシートのH列にTikTok Shopの商品URLを入力して再承認してください。対象行: " + unresolvedRows.join(", ") };
+      return { success: false, message: "商品リンクを確認できないため転記を保留しました。承認待ちシートの「商品リンク」列にTikTok Shopの商品URLを入力して再承認してください。対象行: " + unresolvedRows.join(", ") };
     }
 
     // 転記前に全行の発送シートURLを「店舗発送依頼先情報」タブ（J列→F列）から解決・検証
     const missingBrands = [];
     const resolvedItems = targetRows.map(r => {
-      const brandName = String(r.rowData[PENDING_COL.shopName - 1] || "").trim();
+      const brandName = String(r.rowData[columns.shopName - 1] || "").trim();
       const shopInfo  = resolveShopInfoByName(ss, brandName);
       const url       = shopInfo && shopInfo.shopSheetUrl ? shopInfo.shopSheetUrl : "";
       if (!url) {
@@ -368,7 +425,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
 
     if (missingBrands.length > 0) {
       const errMsg = "《要対応》発送シート未特定（店舗発送依頼先情報のJ列・F列確認）";
-      missingBrands.forEach(m => updatePendingStatus(pendingSheet, m.rowIndex, errMsg));
+      missingBrands.forEach(m => updatePendingStatus(pendingSheet, columns.status, m.rowIndex, errMsg));
       const names = [...new Set(missingBrands.map(m => m.brandName))].join(", ");
       return {
         success: false,
@@ -377,7 +434,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
     }
 
     // 二重実行防止
-    targetRows.forEach(r => updatePendingStatus(pendingSheet, r.rowIndex, "処理中..."));
+    targetRows.forEach(r => updatePendingStatus(pendingSheet, columns.status, r.rowIndex, "処理中..."));
 
     // 同じ発送シートURLごとにグループ化して転記（1申請に複数ブランドが混在しても正しく振り分け）
     const groupsMap = {};
@@ -401,22 +458,20 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
       const firstInfo  = groupItems[0].shopInfo;
 
       const shopName  = manufacturerText_([...new Set(groupItems.map(it => it.brandName).filter(Boolean))].join(" / "));
-      const creatorId = manufacturerText_(firstRow[PENDING_COL.creatorId - 1]);
-      const realName  = manufacturerText_(firstRow[PENDING_COL.realName - 1]);
-      const userId    = String(firstRow[PENDING_COL.userId    - 1] || "");
-      const groupId   = (firstInfo && firstInfo.notifyGroupId) || String(firstRow[PENDING_COL.groupId - 1] || "");
+      const creatorId = manufacturerText_(firstRow[columns.creatorId - 1]);
+      const realName  = manufacturerText_(firstRow[columns.realName - 1]);
+      const groupId   = (firstInfo && firstInfo.notifyGroupId) || String(firstRow[columns.groupId - 1] || "");
 
       const products = groupItems.map(it => ({
-        name:      manufacturerText_(it.row.rowData[PENDING_COL.prodName - 1]),
+        name:      manufacturerText_(it.row.rowData[columns.prodName - 1]),
         url:       it.row.productUrl,
-        variation: manufacturerText_(it.row.rowData[PENDING_COL.prodVar - 1]),
-        details:   manufacturerText_(it.row.rowData[PENDING_COL.prodDetail - 1])
+        variation: manufacturerText_(it.row.rowData[columns.prodVar - 1]),
+        details:   manufacturerText_(it.row.rowData[columns.prodDetail - 1])
       }));
 
       const data = {
-        shopName, shopNotifyGroupId: groupId, shopSheetUrl,
         creatorId, realName, address: manufacturerText_(selectedAddress),
-        userId, requestId, products,
+        products,
         approvedAt: approvedAt  // 承認日時（yyyy/MM/dd HH:mm）
       };
 
@@ -424,23 +479,23 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
       const shopWriteRes = appendToShopExternalSheet(shopSheetUrl, data);
       if (!shopWriteRes || !shopWriteRes.success) {
         const errMsg = shopWriteRes?.pendingStatus || "《要対応》店舗シート書き込み失敗（権限/URL確認）";
-        groupItems.forEach(it => updatePendingStatus(pendingSheet, it.row.rowIndex, errMsg));
+        groupItems.forEach(it => updatePendingStatus(pendingSheet, columns.status, it.row.rowIndex, errMsg));
         failedMessages.push("[" + shopName + "] " + (shopWriteRes ? shopWriteRes.error : "書き込み失敗"));
         return;
       }
 
       // 店舗LINEグループへ発送依頼通知
-      notifyShopGroup(data, shopWriteRes.rowText);
+      notifyShopGroup(groupId, shopWriteRes.rowText);
 
       // 承認日時・リマインド予定日・取得した発送シートURLを記録して「転記済」に更新
       groupItems.forEach(it => {
         const idx = it.row.rowIndex;
-        pendingSheet.getRange(idx, PENDING_COL.approvedAt).setValue(approvedAt);    // N: 承認日時
-        pendingSheet.getRange(idx, PENDING_COL.shopUrl).setValue(shopSheetUrl);     // P: 発送シートURL（記録用）
-        pendingSheet.getRange(idx, PENDING_COL.remindDate).setValue(reminderDateStr); // Q: リマインド予定日
-        pendingSheet.getRange(idx, PENDING_COL.remindSent).setValue("未");           // R: リマインド送信済
-        pendingSheet.getRange(idx, cfg.APPROVAL_COL).setValue(true);                // M: ✅承認（完了後にON）
-        updatePendingStatus(pendingSheet, idx, "転記済");
+        pendingSheet.getRange(idx, columns.approvedAt).setValue(approvedAt);
+        pendingSheet.getRange(idx, columns.shopUrl).setValue(shopSheetUrl);
+        pendingSheet.getRange(idx, columns.remindDate).setValue(reminderDateStr);
+        pendingSheet.getRange(idx, columns.remindSent).setValue("未");
+        pendingSheet.getRange(idx, columns.approval).setValue(true);
+        updatePendingStatus(pendingSheet, columns.status, idx, "転記済");
       });
 
       resultsSummary.push("[" + shopName + "] " + shopWriteRes.rowText);
@@ -472,50 +527,9 @@ function processApprovedRequest(ss, pendingSheet, requestId) {
 }
 
 // =============================================
-// \u30af\u30ea\u30a8\u30a4\u30bf\u30fcDB\u30b7\u30fc\u30c8\u306b\u6c38\u4e45\u4fdd\u5b58
-// =============================================
-
-function appendCreatorDB(ss, data) {
-  const cfg = getConfig();
-  let sheet = ss.getSheetByName(cfg.SHEET_NAME_CREATOR_DB);
-  if (!sheet) {
-    sheet = ss.insertSheet(cfg.SHEET_NAME_CREATOR_DB);
-    sheet.appendRow(["\u53d7\u4ed8\u65e5\u6642","TikTok ID","LINE_USER_ID","LINE_GROUP_ID","\u6c0f\u540d","\u5546\u54c1\u540d","\u30d6\u30e9\u30f3\u30c9\uff08\u5e97\u8217\u540d\uff09","\u5099\u8003\uff08\u5546\u54c1\u30ea\u30f3\u30af\uff09"]);
-    sheet.setFrozenRows(1);
-    sheet.getRange(1,1,1,8).setBackground("#0f172a").setFontColor("#ffffff").setFontWeight("bold");
-  }
-
-  const now = Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy/MM/dd HH:mm");
-  let products = data.products;
-  if (!products || !Array.isArray(products) || products.length === 0) {
-    products = [{ name: data.productName || "\u6307\u5b9a\u306a\u3057", url: data.productUrl || "" }];
-  }
-
-  products.forEach(p => {
-    sheet.appendRow([
-      now,
-      data.creatorId             || "",
-      data.userId                || "",
-      data.shopNotifyGroupId     || data.groupId || "",
-      data.realName              || "",
-      p.name                     || "",
-      p.brand                    || data.shopName || "",
-      sheetLiteral_(p.suppliedUrl || p.url || "")
-    ]);
-  });
-}
-
-// =============================================
 // 承認待ちシートに書き込み（1商品1行）
 // =============================================
 
-/**
- * 承認待ちシートへの追記
- * 列: A:受付日時 B:管理番号 C:店舗名 D:クリエイターID E:氏名 F:住所確認
- *     G:商品名 H:商品リンク I:希望バリエーション J:商品詳細
- *     K:LINE_USER_ID L:LINE_GROUP_ID M:✅承認 N:承認日時 O:ステータス P:発送シートURL
- *     Q:次回リマインド予定日 R:リマインド状態 S:アフィリエイトリンク T:リマインド送信回数
- */
 function appendPendingRecords(ss, data) {
   const cfg = getConfig();
   let sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
@@ -527,7 +541,9 @@ function appendPendingRecords(ss, data) {
   const now       = Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy/MM/dd HH:mm");
   const checkText = data.addressConfirmed ? "\u5909\u66f4\u306a\u3057" : "\u5909\u66f4\u3042\u308a/\u521d\u56de";
 
-  ensurePendingLinkColumns_(sheet);
+  const layout = readPendingLayout_(sheet);
+  ensurePendingHeaders_(sheet, layout.order, layout.headers);
+  const columns = layout.columns;
 
   data.products.forEach(p => {
     let rowShopName = p.brand || data.shopName;
@@ -535,7 +551,7 @@ function appendPendingRecords(ss, data) {
     let rowGroupId  = data.shopNotifyGroupId || data.groupId || "";
 
     if (p.brand) {
-      rowShopName = p.brand; // クリエイターが選んだブランド名をそのままC列に残す
+      rowShopName = p.brand;
       const info = resolveShopInfoByName(ss, p.brand);
       if (info) {
         if (info.shopSheetUrl)  rowShopUrl = info.shopSheetUrl;
@@ -543,70 +559,48 @@ function appendPendingRecords(ss, data) {
       }
     }
 
-    const rowData = [
-      now,                                              // A: 受付日時
-      data.requestId,                                   // B: 管理番号
-      rowShopName,                                      // C: 店舗名（ブランド名）
-      data.creatorId,                                   // D: クリエイターID
-      data.realName,                                    // E: 氏名
-      checkText,                                        // F: 住所確認
-      p.name,                                           // G: 商品名
-      p.url       || "",                                // H: 商品リンク
-      p.variation || "-",                               // I: 希望バリエーション
-      p.details   || "-",                               // J: 商品詳細
-      data.userId                           || "",      // K: LINE_USER_ID
-      rowGroupId,                                       // L: LINE_GROUP_ID
-      false,                                            // M: ✅承認
-      "",                                               // N: 承認日時
-      p.url ? "受付中" : "《要対応》商品リンク要確認",       // O: ステータス
-      rowShopUrl,                                       // P: 発送シートURL
-      "",                                               // Q: リマインド予定日
-      "",                                               // R: リマインド状態
-      p.affiliateUrl || "",                             // S: アフィリエイトリンク
-      "",                                               // T: リマインド送信回数
-      ""                                                // U: LINE送信試行
-    ];
-
-    // A列（受付日時）が空いている最初の行を確実に探して書き込む
-    const targetRow = findFirstEmptyRowInPending(sheet);
+    const fields = {
+      shopName: rowShopName,
+      creatorId: data.creatorId,
+      realName: data.realName,
+      addrCheck: checkText,
+      prodName: p.name,
+      prodUrl: p.url || "",
+      prodVar: p.variation || "-",
+      prodDetail: p.details || "-",
+      approval: false,
+      status: p.url ? "受付中" : "《要対応》商品リンク要確認",
+      shopUrl: rowShopUrl,
+      affiliateUrl: p.affiliateUrl || "",
+      recvAt: now,
+      userId: data.userId || "",
+      groupId: rowGroupId,
+      reqId: data.requestId
+    };
+    const rowData = layout.order.map(key => sheetLiteral_(fields[key] ?? ""));
+    const targetRow = findFirstEmptyRowInPending(sheet, columns);
     if (targetRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
-    sheet.getRange(targetRow, 1, 1, rowData.length).setValues([rowData.map(sheetLiteral_)]);
-    if (!p.url) updatePendingStatus(sheet, targetRow, "《要対応》商品リンク要確認");
+    sheet.getRange(targetRow, 1, 1, rowData.length).setValues([rowData]);
+    if (!p.url) updatePendingStatus(sheet, columns.status, targetRow, fields.status);
     // 承認列のチェックボックスと書式を保証
-    sheet.getRange(targetRow, PENDING_COL.approval).setDataValidation(
+    sheet.getRange(targetRow, columns.approval).setDataValidation(
       SpreadsheetApp.newDataValidation().requireCheckbox().build()
     );
   });
 }
 
-/**
- * 承認待ちシートで実際にデータが入っていない最初の行（A列が空の行）を探す
- */
-function findFirstEmptyRowInPending(sheet) {
-  const colA = sheet.getRange("A:A").getValues();
-  for (let r = 1; r < colA.length; r++) {
-    if (!colA[r][0] || String(colA[r][0]).trim() === "") {
-      return r + 1; // 1始まりの行番号
-    }
+function findFirstEmptyRowInPending(sheet, columns) {
+  const lastRow = sheet.getLastRow();
+  const times = sheet.getRange(1, columns.recvAt, lastRow, 1).getValues();
+  const ids = sheet.getRange(1, columns.reqId, lastRow, 1).getValues();
+  for (let index = 1; index < lastRow; index++) {
+    if (!String(times[index][0] ?? "").trim() && !String(ids[index][0] ?? "").trim()) return index + 1;
   }
-  return colA.length + 1;
+  return lastRow + 1;
 }
 
-function ensurePendingLinkColumns_(sheet) {
-  const required = PENDING_COL.remindAttempt;
-  const existing = sheet.getMaxColumns();
-  if (existing < required) sheet.insertColumnsAfter(existing, required - existing);
-  const headers = ["アフィリエイトリンク（社内用）", "リマインド送信回数", "LINE送信試行"];
-  const range = sheet.getRange(1, PENDING_COL.affiliateUrl, 1, headers.length);
-  const previous = range.getValues()[0];
-  if (previous.some((value, i) => value && value !== headers[i])) {
-    throw new Error("承認待ちシートのS〜U列に別の見出しがあります。既存データを確認してください。");
-  }
-  if (previous.some((value, i) => value !== headers[i])) range.setValues([headers]);
-}
-
-function updatePendingStatus(sheet, rowIndex, statusText) {
-  const cell = sheet.getRange(rowIndex, PENDING_COL.status);
+function updatePendingStatus(sheet, statusColumn, rowIndex, statusText) {
+  const cell = sheet.getRange(rowIndex, statusColumn);
   cell.setValue(statusText);
   if      (statusText === "\u8ee2\u8a18\u6e08")                              cell.setBackground("#dcfce7").setFontColor("#166534").setFontWeight("bold");
   else if (statusText.includes("\u8981\u5bfe\u5fdc") || statusText.includes("\u5931\u6557")) cell.setBackground("#fef08a").setFontColor("#854d0e").setFontWeight("bold");
@@ -624,23 +618,20 @@ function formatPendingSheet() {
   let sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   if (!sheet) {
     sheet = ss.insertSheet(cfg.SHEET_NAME_PENDING);
+    ensurePendingHeaders_(sheet, PENDING_ORDER);
   }
 
-  const headers = [
-    "\u53d7\u4ed8\u65e5\u6642", "\u7ba1\u7406\u756a\u53f7", "\u5e97\u8217\u540d", "\u30af\u30ea\u30a8\u30a4\u30bf\u30fcID", "\u6c0f\u540d", "\u4f4f\u6240\u78ba\u8a8d",
-    "\u5546\u54c1\u540d", "\u5546\u54c1\u30ea\u30f3\u30af", "\u5e0c\u671b\u30d0\u30ea\u30a8\u30fc\u30b7\u30e7\u30f3", "\u5546\u54c1\u8a73\u7d30\u30fb\u3054\u8981\u671b",
-    "LINE_USER_ID", "LINE_GROUP_ID", "\u2705\u627f\u8a8d", "\u627f\u8a8d\u65e5\u6642", "\u30b9\u30c6\u30fc\u30bf\u30b9", "\u767a\u9001\u30b7\u30fc\u30c8URL",
-    "次回リマインド予定日", "リマインド状態", "アフィリエイトリンク（社内用）", "リマインド送信回数", "LINE送信試行"
-  ];
-
-  ensurePendingLinkColumns_(sheet);
+  const layout = readPendingLayout_(sheet);
+  ensurePendingHeaders_(sheet, layout.order, layout.headers);
+  const columns = layout.columns;
+  const headers = layout.order.map(key => PENDING_FIELDS[key][0]);
   // 1. 既存の有効データを行番号に関係なく救出（下のほうに飛んだデータも救済）
   const allValues = sheet.getDataRange().getValues();
   const validDataRows = [];
   for (let i = 1; i < allValues.length; i++) {
     const row = allValues[i];
-    // A列(受付日時)またはB列(管理番号)が入っていれば有効データとみなす
-    if ((row[0] && String(row[0]).trim()) || (row[1] && String(row[1]).trim())) {
+    // 受付日時または管理番号が入っていれば有効データとみなす
+    if (String(row[columns.recvAt - 1] ?? "").trim() || String(row[columns.reqId - 1] ?? "").trim()) {
       validDataRows.push(headers.map((_, col) => sheetLiteral_(row[col] ?? "")));
     }
   }
@@ -670,31 +661,8 @@ function formatPendingSheet() {
     .setVerticalAlignment("middle");
 
   // 5. 各列の幅（文字が見切れないよう最適化）
-  const colWidths = {
-    1: 140, // A: 受付日時
-    2: 190, // B: 管理番号
-    3: 130, // C: 店舗名
-    4: 130, // D: クリエイターID
-    5: 110, // E: 氏名
-    6: 100, // F: 住所確認
-    7: 190, // G: 商品名
-    8: 160, // H: 商品リンク
-    9: 130, // I: 希望バリエーション
-    10: 180, // J: 商品詳細・ご要望
-    11: 100, // K: LINE_USER_ID
-    12: 100, // L: LINE_GROUP_ID
-    13: 70,  // M: ✅承認
-    14: 140, // N: 承認日時
-    15: 110, // O: ステータス
-    16: 150, // P: 発送シートURL
-    17: 120, // Q: リマインド予定日
-    18: 140, // R: リマインド状態
-    19: 240, // S: アフィリエイトリンク
-    20: 140, // T: リマインド送信回数
-    21: 120  // U: LINE送信試行
-  };
-  Object.keys(colWidths).forEach(c => {
-    sheet.setColumnWidth(Number(c), colWidths[c]);
+  layout.order.forEach(key => {
+    sheet.setColumnWidth(columns[key], PENDING_FIELDS[key][1]);
   });
 
   // 6. データ行の高さと書式
@@ -702,18 +670,18 @@ function formatPendingSheet() {
   sheet.setRowHeights(2, targetRowCount, 32);
   sheet.getRange(2, 1, targetRowCount, headers.length).setVerticalAlignment("middle").setFontSize(10);
 
-  // 中央揃え: A, B, F, K, L, M, N, O, Q, R
-  [1, 2, 6, 11, 12, 13, 14, 15, 17, 18, 20].forEach(col => {
-    sheet.getRange(2, col, targetRowCount, 1).setHorizontalAlignment("center");
+  ["recvAt", "reqId", "addrCheck", "userId", "groupId", "approval", "approvedAt",
+    "status", "remindDate", "remindSent", "remindCount"].forEach(key => {
+    sheet.getRange(2, columns[key], targetRowCount, 1).setHorizontalAlignment("center");
   });
-  // 左揃え: C, D, E, G, H, I, J, P
-  [3, 4, 5, 7, 8, 9, 10, 16, 19].forEach(col => {
-    sheet.getRange(2, col, targetRowCount, 1).setHorizontalAlignment("left");
+  ["shopName", "creatorId", "realName", "prodName", "prodUrl", "prodVar", "prodDetail",
+    "shopUrl", "affiliateUrl"].forEach(key => {
+    sheet.getRange(2, columns[key], targetRowCount, 1).setHorizontalAlignment("left");
   });
 
   // 7. 有効データが存在する行にチェックボックスを設定
   if (validDataRows.length > 0) {
-    sheet.getRange(2, PENDING_COL.approval, validDataRows.length, 1).setDataValidation(
+    sheet.getRange(2, columns.approval, validDataRows.length, 1).setDataValidation(
       SpreadsheetApp.newDataValidation().requireCheckbox().build()
     );
   }
@@ -767,27 +735,29 @@ function checkAndSendReminders() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return;
   try {
-    ensurePendingLinkColumns_(sheet);
+    const layout = readPendingLayout_(sheet);
+    ensurePendingHeaders_(sheet, layout.order, layout.headers);
+    const columns = layout.columns;
     const rows = sheet.getDataRange().getValues();
     const now = new Date();
     const today = Utilities.formatDate(now, "Asia/Tokyo", "yyyy/MM/dd");
 
     for (let index = 1; index < rows.length; index++) {
       const row = rows[index];
-      const state = String(row[PENDING_COL.remindSent - 1] || "");
-      const status = row[PENDING_COL.status - 1];
-      const due = row[PENDING_COL.remindDate - 1];
-      const userId = String(row[PENDING_COL.userId - 1] || "").trim();
+      const state = String(row[columns.remindSent - 1] || "");
+      const status = row[columns.status - 1];
+      const due = row[columns.remindDate - 1];
+      const userId = String(row[columns.userId - 1] || "").trim();
       if (status !== "転記済" || !due || !/^U[0-9a-f]{32}$/i.test(userId) ||
           state === "停止" || state === "送信結果要確認" || state.startsWith("送信済")) continue;
 
       const date = due instanceof Date ? due : new Date(due);
       if (Number.isNaN(date.getTime()) || today < Utilities.formatDate(date, "Asia/Tokyo", "yyyy/MM/dd")) continue;
 
-      const productName = String(row[PENDING_COL.prodName - 1] || "サンプル");
-      const affiliateUrl = affiliateTikTokUrl_(row[PENDING_COL.affiliateUrl - 1]) ||
-        affiliateTikTokUrl_(row[PENDING_COL.prodUrl - 1]);
-      const count = Number(row[PENDING_COL.remindCount - 1]) || 0;
+      const productName = String(row[columns.prodName - 1] || "サンプル");
+      const affiliateUrl = affiliateTikTokUrl_(row[columns.affiliateUrl - 1]) ||
+        affiliateTikTokUrl_(row[columns.prodUrl - 1]);
+      const count = Number(row[columns.remindCount - 1]) || 0;
       const maxSends = affiliateUrl ? cfg.AFFILIATE_REMINDER_MAX_SENDS : 1;
       if (count >= maxSends) continue;
 
@@ -800,9 +770,9 @@ function checkAndSendReminders() {
         (link ? "\n\nご紹介用のアフィリエイトリンク\n" + link : "");
 
       const rowIndex = index + 1;
-      const attemptCell = sheet.getRange(rowIndex, PENDING_COL.remindAttempt);
-      const stateCell = sheet.getRange(rowIndex, PENDING_COL.remindSent);
-      const attempt = String(row[PENDING_COL.remindAttempt - 1] || "");
+      const attemptCell = sheet.getRange(rowIndex, columns.remindAttempt);
+      const stateCell = sheet.getRange(rowIndex, columns.remindSent);
+      const attempt = String(row[columns.remindAttempt - 1] || "");
       let [startedAt, retryKey] = attempt.split("|");
       if (retryKey && now.getTime() - Number(startedAt) >= 86400000) {
         stateCell.setValue("送信結果要確認");
@@ -825,7 +795,7 @@ function checkAndSendReminders() {
       const nextDue = sentCount < maxSends ? Utilities.formatDate(nextDate, "Asia/Tokyo", "yyyy/MM/dd") : "";
       const sentState = (nextDue ? "次回送信予定" : "送信済") + " (" +
         Utilities.formatDate(now, "Asia/Tokyo", "MM/dd") + ")";
-      sheet.getRange(rowIndex, PENDING_COL.remindDate, 1, 5).setValues([[nextDue, sentState, affiliateUrl, sentCount, ""]]);
+      sheet.getRange(rowIndex, columns.remindDate, 1, 5).setValues([[nextDue, sentState, affiliateUrl, sentCount, ""]]);
       SpreadsheetApp.flush();
     }
   } finally {
@@ -910,7 +880,7 @@ function lookupAddress(ss, creatorId, realName, addressConfirmed) {
 // =============================================
 
 /**
- * ブランド名（承認待ちシートC列）から「店舗発送依頼先情報」タブのJ列を検索し、
+ * ブランド名（承認待ちシートの「店舗名」列）から「店舗発送依頼先情報」タブのJ列を検索し、
  * 「発送シート」列（F列）にあるスプレッドシートURL等の店舗情報を取得する。
  * J列は "A\B\C" / "A\\B\\C" のようなバックスラッシュ区切りの複数ブランド表記に対応。
  */
@@ -1298,47 +1268,12 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
 // \u5e97\u8217LINE\u30b0\u30eb\u30fc\u30d7\u3078\u767a\u9001\u4f9d\u983c\u901a\u77e5
 // =============================================
 
-function notifyShopGroup(data, shopRowText) {
-  const targetChatId = data.shopNotifyGroupId;
-  if (!targetChatId) { Logger.log("No group ID, skip"); return; }
+function notifyShopGroup(groupId, shopRowText) {
+  if (!groupId) { Logger.log("No group ID, skip"); return; }
 
-  let products = data.products;
-  if (!products || !Array.isArray(products) || products.length === 0) {
-    products = [{ name: data.productName || "\u6307\u5b9a\u306a\u3057", url: "", variation: "", details: "" }];
-  }
-
-  let productText = "";
-  if (products.length === 1) {
-    const p = products[0];
-    productText = "\u25a0 \u5546\u54c1: " + p.name;
-    if (p.url)       productText += "\n\u25a0 \u30ea\u30f3\u30af: " + p.url;
-    if (p.variation) productText += "\n\u25a0 \u30d0\u30ea\u30a8\u30fc\u30b7\u30e7\u30f3: " + p.variation;
-    if (p.details)   productText += "\n\u25a0 \u8a73\u7d30\u30fb\u3054\u8981\u671b: " + p.details;
-  } else {
-    productText = "\u25a0 \u7533\u8acb\u5546\u54c1 (\u8a08" + products.length + "\u70b9):\n" + products.map((p, i) => {
-      let s = "\u30fb\u3010\u5546\u54c1" + (i + 1) + "\u3011" + p.name;
-      if (p.variation) s += "\n  \u2514 \u30d0\u30ea\u30a8\u30fc\u30b7\u30e7\u30f3: " + p.variation;
-      if (p.url)       s += "\n  \u2514 \u30ea\u30f3\u30af: " + p.url;
-      if (p.details)   s += "\n  \u2514 \u8a73\u7d30\u30fb\u5099\u8003: " + p.details;
-      return s;
-    }).join("\n");
-  }
-
-  const shopSheetPart = shopRowText ? ("\n\u25a0 \u5e97\u8217\u69d8\u767a\u9001\u30b7\u30fc\u30c8: \u3010" + shopRowText + "\u3011\u306b\u81ea\u52d5\u8a18\u5165\u6e08") : "";
-
-  const msg =
-    "\u304a\u75b2\u308c\u69d8\u3067\u3059\uff01\n" +
-    "\u5546\u54c1\u30b5\u30f3\u30d7\u30eb\u306e\u767a\u9001\u4f9d\u983c\u3092\u304a\u9858\u3044\u3044\u305f\u3057\u307e\u3059\uff01\n\n" +
-    "\u25a0 \u5e97\u8217\u69d8: " + data.shopName + "\n" +
-    "\u25a0 \u30af\u30ea\u30a8\u30a4\u30bf\u30fc: " + data.creatorId + " (" + data.realName + "\u69d8)\n\n" +
-    productText + "\n\n" +
-    "\u25a0 \u304a\u5c4a\u3051\u5148\u60c5\u5831:\n" +
-    "\u30fb\u304a\u540d\u524d: " + data.realName + " \u69d8\n" +
-    "\u30fb\u3054\u4f4f\u6240: " + (data.address || "\u78ba\u8a8d\u4e2d") +
-    shopSheetPart + "\n\n" +
-    "\u3054\u78ba\u8a8d\u306e\u4e0a\u3001\u767a\u9001\u624b\u914d\u3092\u304a\u9858\u3044\u3044\u305f\u3057\u307e\u3059\ud83d\ude47\u200d\u2642\ufe0f";
-
-  pushLineMessage(targetChatId, msg);
+  const message = "発送依頼シートの【" + shopRowText + "】に記入しました。\n" +
+    "ご確認の上、発送手配をお願いいたします。";
+  pushLineMessage(groupId, message);
 }
 
 // =============================================
@@ -1398,6 +1333,7 @@ function onOpen() {
     .createMenu("発送システム")
     .addItem("✅ 選択行を承認する", "approveSelectedRow")
     .addSeparator()
+    .addItem("承認待ちシートの列を並べ替える", "migratePendingColumns")
     .addItem("承認待ちシートを整形", "formatPendingSheet")
     .addToUi();
 }
@@ -1431,13 +1367,14 @@ function approveSelectedRow() {
     return;
   }
 
-  const rowData   = activeSheet.getRange(row, 1, 1, PENDING_COL.remindSent).getValues()[0];
-  const requestId = String(rowData[PENDING_COL.reqId    - 1] || "");
-  const brandName = String(rowData[PENDING_COL.shopName - 1] || "").trim();
-  const status    = String(rowData[PENDING_COL.status   - 1] || "");
-  const creatorId = String(rowData[PENDING_COL.creatorId - 1] || "");
-  const realName  = String(rowData[PENDING_COL.realName  - 1] || "");
-  const addrCheck = String(rowData[PENDING_COL.addrCheck - 1] || "");
+  const columns = readPendingLayout_(activeSheet).columns;
+  const rowData = activeSheet.getRange(row, 1, 1, Math.max(columns.reqId, columns.status)).getValues()[0];
+  const requestId = String(rowData[columns.reqId    - 1] || "");
+  const brandName = String(rowData[columns.shopName - 1] || "").trim();
+  const status    = String(rowData[columns.status   - 1] || "");
+  const creatorId = String(rowData[columns.creatorId - 1] || "");
+  const realName  = String(rowData[columns.realName  - 1] || "");
+  const addrCheck = String(rowData[columns.addrCheck - 1] || "");
 
   if (!requestId) {
     ui.alert("エラー", "この行にはデータがありません。", ui.ButtonSet.OK);
