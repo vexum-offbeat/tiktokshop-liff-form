@@ -264,7 +264,7 @@ function processRequestData(data) {
 
 /**
  * onApprovalEdit は廃止しました。
- * 承認は「発送システム」メニュー → 「選択行を承認する」から行ってください。
+ * 承認は「発送システム」メニューから行ってください。
  */
 function onApprovalEdit(e) {
   // 旧チェックボックストリガー方式は廃止。何もしない。
@@ -373,24 +373,32 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
     const columns = layout.columns;
     const allData = pendingSheet.getDataRange().getValues();
 
-    // メニューからの承認は、確認画面を表示した時点の選択行に限定する。
-    const selection = selectedRows && new Map(selectedRows.map(row => [row.rowIndex, row.key]));
+    // 確認画面の対象をロック取得後に照合し、完了済みや処理中の行は転記しない。
+    const selection = selectedRows && new Map(selectedRows.map(row => [row.rowIndex, row]));
     const targetRows = [];
+    const skippedRows = [];
     for (let i = 1; i < allData.length; i++) {
-      const rowId = String(allData[i][columns.reqId - 1]  || "");
-      const st    = String(allData[i][columns.status - 1] || "");
-      const isSelected = !selection || selection.get(i + 1) === approvalRowKey_(allData[i], columns);
-      if (rowId === requestId && isSelected && st !== "転記済" && st !== "処理中...") {
-        targetRows.push({ rowIndex: i + 1, rowData: allData[i] });
+      const row = allData[i];
+      if (String(row[columns.reqId - 1] || "") !== requestId) continue;
+      const selected = selection?.get(i + 1);
+      if (selection && selected?.key !== approvalRowKey_(row, columns)) continue;
+
+      const status = String(row[columns.status - 1] || "").trim();
+      if (status === "転記済" || status === "処理中...") {
+        if (selection) skippedRows.push((i + 1) + "行目　" + status);
+        continue;
       }
+      if (selected?.requiresCheck && row[columns.approval - 1] !== true) continue;
+      targetRows.push({ rowIndex: i + 1, rowData: row });
     }
 
-    if (selection && targetRows.length !== selection.size) {
-      return { success: false, message: "確認画面を表示した後で、選択行が移動・更新されました。対象を選び直してください。" };
+    if (selection && targetRows.length + skippedRows.length !== selection.size) {
+      return { success: false, message: "確認画面の表示後に対象行が更新されました。チェックと行の内容を確認し、もう一度承認してください。" };
     }
 
-    if (targetRows.length === 0) {
-      return { success: false, message: "対象行が見つかりません（すでに転記済みの可能性があります）。" };
+    const skippedMessage = skippedRows.length ? "\n\n今回の転記対象外\n" + skippedRows.join("\n") : "";
+    if (!targetRows.length) {
+      return { success: false, message: "新たに転記する行がありません。" + skippedMessage };
     }
 
     const unresolvedRows = [];
@@ -440,6 +448,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
 
     // 二重実行防止
     targetRows.forEach(r => updatePendingStatus(pendingSheet, columns.status, r.rowIndex, "処理中..."));
+    SpreadsheetApp.flush();
 
     // 同じ発送シートURLごとにグループ化して転記（1申請に複数ブランドが混在しても正しく振り分け）
     const groupsMap = {};
@@ -496,9 +505,6 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
         return;
       }
 
-      // 店舗LINEグループへ発送依頼通知
-      notifyShopGroup(groupId, shopWriteRes.rowText);
-
       // 承認日時・リマインド予定日・取得した発送シートURLを記録して「転記済」に更新
       groupItems.forEach(it => {
         const idx = it.row.rowIndex;
@@ -509,6 +515,10 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
         pendingSheet.getRange(idx, columns.approval).setValue(true);
         updatePendingStatus(pendingSheet, columns.status, idx, "転記済");
       });
+      SpreadsheetApp.flush();
+
+      // 転記結果を保存した後に店舗LINEグループへ通知する。
+      notifyShopGroup(groupId, shopWriteRes.rowText);
 
       const writtenProducts = products.map((product, index) =>
         (shopWriteRes.startRow + index) + "行目　" + (product.name || "商品名未入力")
@@ -528,18 +538,22 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
         success: false,
         message: "発送シートに書き込めなかった商品があります。\n\n" +
                  failedMessages.join("\n\n") +
-                 (resultsSummary.length > 0 ? "\n\n転記できた内容\n" + resultsSummary.join("\n\n") : "")
+                 (resultsSummary.length > 0 ? "\n\n転記できた内容\n" + resultsSummary.join("\n\n") : "") + skippedMessage
       };
     }
 
     return {
       success: true,
       message: "発送シートへの転記が完了しました。\n\n" + resultsSummary.join("\n\n") +
-               "\n\nお届け先　" + formatDeliveryAddress_(destination)
+               "\n\nお届け先　" + formatDeliveryAddress_(destination) + skippedMessage
     };
 
   } finally {
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -1446,7 +1460,8 @@ function createJsonResponse(obj) {
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("発送システム")
-    .addItem("✅ 選択行を承認する", "approveSelectedRow")
+    .addItem("✅ チェックした行を一括承認する", "approveCheckedRows")
+    .addItem("選択行を承認する", "approveSelectedRow")
     .addSeparator()
     .addItem("承認待ちシートの列を並べ替える", "migratePendingColumns")
     .addItem("承認待ちシートを整形", "formatPendingSheet")
@@ -1457,36 +1472,54 @@ function onOpen() {
 // メニューから承認する（住所1件 or 複数で分岐）
 // =============================================
 
+function approveCheckedRows() {
+  approvePendingRows_(true);
+}
+
 function approveSelectedRow() {
+  approvePendingRows_(false);
+}
+
+function approvePendingRows_(checkedOnly) {
   const ui = SpreadsheetApp.getUi();
   const ss = getSpreadsheet();
   const cfg = getConfig();
   const sheet = SpreadsheetApp.getActiveSheet();
   if (!sheet || sheet.getName() !== cfg.SHEET_NAME_PENDING || sheet.getParent().getId() !== ss.getId()) {
-    ui.alert("エラー", "管理用の承認待ちシートで、承認する商品の行を選択してください。", ui.ButtonSet.OK);
-    return;
-  }
-
-  const ranges = SpreadsheetApp.getActiveRangeList()?.getRanges() || [];
-  const values = sheet.getDataRange().getValues();
-  const selected = new Set();
-  for (const range of ranges) {
-    for (let row = Math.max(2, range.getRow()); row <= Math.min(values.length, range.getLastRow()); row++) {
-      selected.add(row);
-    }
-  }
-  if (!selected.size) {
-    ui.alert("確認", "承認する商品の行にあるセルを選択してください。", ui.ButtonSet.OK);
+    ui.alert("エラー", "管理用の承認待ちシートから承認してください。", ui.ButtonSet.OK);
     return;
   }
 
   const { columns } = readPendingLayout_(sheet);
+  const values = sheet.getDataRange().getValues();
+  const selected = new Set();
+  if (checkedOnly) {
+    for (let i = 1; i < values.length; i++) {
+      const row = values[i];
+      const status = String(row[columns.status - 1] || "").trim();
+      if (row[columns.approval - 1] === true && status !== "転記済") selected.add(i + 1);
+    }
+  } else {
+    const ranges = SpreadsheetApp.getActiveRangeList()?.getRanges() || [];
+    for (const range of ranges) {
+      for (let row = Math.max(2, range.getRow()); row <= Math.min(values.length, range.getLastRow()); row++) {
+        selected.add(row);
+      }
+    }
+  }
+  if (!selected.size) {
+    const message = checkedOnly
+      ? "承認にチェックが入った未転記の行がありません。"
+      : "承認する商品の行にあるセルを選択してください。";
+    ui.alert("確認", message, ui.ButtonSet.OK);
+    return;
+  }
   const requests = new Map();
   const skipped = [];
   for (const rowIndex of [...selected].sort((a, b) => a - b)) {
     const row = values[rowIndex - 1];
     const requestId = String(row[columns.reqId - 1] || "");
-    const status = row[columns.status - 1];
+    const status = String(row[columns.status - 1] || "").trim();
     const brand = String(row[columns.shopName - 1] || "").trim();
     const product = String(row[columns.prodName - 1] || "商品名未入力");
     const label = rowIndex + "行目　" + brand + " / " + product;
@@ -1510,7 +1543,7 @@ function approveSelectedRow() {
       request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed) };
       requests.set(destinationKey, request);
     }
-    request.rows.push({ rowIndex, key: approvalRowKey_(row, columns) });
+    request.rows.push({ rowIndex, key: approvalRowKey_(row, columns), requiresCheck: checkedOnly });
     request.labels.push(label);
   }
 
@@ -1527,15 +1560,16 @@ function approveSelectedRow() {
     ui.alert("確認", "承認できる行がありません。" + skippedMessage, ui.ButtonSet.OK);
     return;
   }
+  const title = checkedOnly ? "チェックした行の一括承認" : "選択行の承認";
   if (ready.some(request => request.candidates.length > 1)) {
-    showBatchAddressDialog_(ready, skippedMessage);
+    showBatchAddressDialog_(ready, skippedMessage, title);
     return;
   }
 
   const preview = ready.map(request =>
     request.labels.join("\n") + "\nお届け先　" + formatDeliveryAddress_(request.candidates[0])
   ).join("\n\n");
-  const answer = ui.alert("選択行の承認", preview + skippedMessage, ui.ButtonSet.YES_NO);
+  const answer = ui.alert(title, preview + skippedMessage, ui.ButtonSet.YES_NO);
   if (answer !== ui.Button.YES) return;
   const jobs = ready.map(({ requestId, rows, candidates }) => ({ requestId, rows, destination: candidates[0] }));
   const result = executeSelectedApprovals_(ss, sheet, jobs);
@@ -1552,7 +1586,13 @@ function executeSelectedApprovals_(ss, sheet, jobs) {
     if (!Array.isArray(job.rows) || !job.rows.length || !job.destination?.address) {
       return { success: false, message: "承認行またはお届け先を確認してください。" };
     }
-    return executeApproval(ss, sheet, job.requestId, job.destination, job.rows);
+    try {
+      return executeApproval(ss, sheet, job.requestId, job.destination, job.rows);
+    } catch (error) {
+      Logger.log("承認処理でエラーが発生しました。");
+      const rows = job.rows.map(row => row.rowIndex).join("、");
+      return { success: false, message: rows + "行目の承認処理が中断されました。転記先とステータスを確認してください。" };
+    }
   });
   return { success: results.every(result => result.success), message: results.map(result => result.message).join("\n\n") };
 }
@@ -1575,7 +1615,7 @@ function htmlEscape(str) {
     .replace(/"/g, "&quot;");
 }
 
-function showBatchAddressDialog_(requests, skippedMessage) {
+function showBatchAddressDialog_(requests, skippedMessage, title) {
   const requestsJson = JSON.stringify(requests).replace(/</g, "\\u003c");
   const sections = requests.map((request, index) => {
     const labels = request.labels.map(htmlEscape).join("<br>");
@@ -1593,7 +1633,7 @@ function showBatchAddressDialog_(requests, skippedMessage) {
     '<!DOCTYPE html><html><head><meta charset="UTF-8"><style>' +
     'body{font:14px sans-serif;padding:12px;color:#1e293b}fieldset{margin:0 0 12px;border:1px solid #cbd5e1}' +
     'select{max-width:100%;padding:4px}button{margin-right:8px;padding:6px 10px}p{white-space:pre-wrap}' +
-    '</style></head><body><h3>お届け先を確認して選択行を承認</h3>' +
+    '</style></head><body><h3>お届け先を確認して承認</h3>' +
     '<form onsubmit="submitApproval(event)">' + sections + '<p>' + htmlEscape(skippedMessage.trim()) + '</p>' +
     '<button type="submit">表示した商品を承認する</button>' +
     '<button type="button" onclick="google.script.host.close()">キャンセル</button>' +
@@ -1612,7 +1652,7 @@ function showBatchAddressDialog_(requests, skippedMessage) {
     '      buttons.forEach(button => button.disabled=false); }).doSelectedApprovals(jobs);' +
     '}' + '</script></body></html>'
   ).setWidth(670).setHeight(440);
-  SpreadsheetApp.getUi().showModalDialog(html, "選択行の承認");
+  SpreadsheetApp.getUi().showModalDialog(html, title);
 }
 
 /**
