@@ -352,8 +352,8 @@ function migratePendingColumns() {
 
 /**
  * 承認処理の本体。住所が確定した後に呼ばれる。
- * 各行のブランド名をもとに「店舗発送依頼先情報」タブのJ列を検索し、
- * F列（「発送シート」列）のURLを取得して外部スプレッドシートへ転記する。
+ * 各行の店舗名を「店舗発送依頼先情報」タブで照合し、
+ * G列の直接入力URLを優先して、外部スプレッドシートへ転記する。
  * @param {Spreadsheet} ss
  * @param {Sheet} pendingSheet
  * @param {string} requestId
@@ -917,7 +917,33 @@ function isPhoneHeader_(header) {
 // 店舗マスタから店舗情報を取得
 // =============================================
 
-/** 店舗名とJ列の別名を照合し、該当する一行から発送先を取得する。 */
+function readShopMasterColumns_(headerRow) {
+  const headers = headerRow.map(value => String(value || "").normalize("NFKC").replace(/\s/g, "").toLowerCase());
+  const shop = headers.indexOf("ショップ");
+  const alias = headers.findIndex(header => ["ブランド名", "別名"].includes(header));
+  const insertedUrlColumn = headers[6] !== "備考" && headers[7] === "備考";
+  const shipping = headers.indexOf("発送シート");
+  const similarShipping = headers.findIndex(header => header.includes("発送シート"));
+  return {
+    shop: shop >= 0 ? shop : 0,
+    alias: alias >= 0 ? alias : insertedUrlColumn ? 10 : 9,
+    shipping: shipping >= 0 ? shipping : similarShipping >= 0 ? similarShipping : 5,
+    directUrl: headers[6] === "備考" ? -1 : 6,
+    namedUrl: headers.indexOf("発送先url")
+  };
+}
+
+function readShopMasterShippingUrl_(sheet, row, rowNumber, columns) {
+  for (const column of [columns.directUrl, columns.namedUrl]) {
+    const url = String(row[column] || "").trim();
+    if (/^https:\/\/docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/[\w-]+(?:[/?#][^\s]*)?$/i.test(url)) {
+      return url;
+    }
+  }
+  return extractUrlFromCell(sheet.getRange(rowNumber, columns.shipping + 1));
+}
+
+/** 店舗名と別名を照合し、該当する一行から発送先を取得する。 */
 function resolveShopInfoByName(ss, brandName) {
   const target = String(brandName || "").trim();
   if (!target) return { issue: "店舗名が空欄" };
@@ -931,19 +957,13 @@ function resolveShopInfoByName(ss, brandName) {
 
   const values = master.getRange(1, 1, lastRow, Math.max(master.getLastColumn(), 10)).getValues();
   const normalize = value => String(value || "").replace(/[\s\u3000]/g, "").toLowerCase();
-  const headers = values[0].map(normalize);
-  const shopCol = headers.includes("ショップ") ? headers.indexOf("ショップ") : 0;
-  const aliasCol = 9;
-  const urlCol = headers.indexOf("発送シート");
-  const similarUrlCol = headers.findIndex(header => header.includes("発送シート"));
-  const shippingCol = urlCol >= 0 ? urlCol : similarUrlCol >= 0 ? similarUrlCol : 5;
-  const fallbackCol = headers.indexOf("発送先url");
+  const columns = readShopMasterColumns_(values[0]);
   const targetName = normalize(target);
   const matches = [];
 
   values.slice(1).forEach((row, index) => {
-    const aliases = String(row[aliasCol] || "").split(/[\\￥＼]+/).map(normalize);
-    if (normalize(row[shopCol]) === targetName || aliases.includes(targetName)) {
+    const aliases = String(row[columns.alias] || "").split(/[\\￥＼]+/).map(normalize);
+    if (normalize(row[columns.shop]) === targetName || aliases.includes(targetName)) {
       matches.push(index + 2);
     }
   });
@@ -955,21 +975,15 @@ function resolveShopInfoByName(ss, brandName) {
 
   const rowNumber = matches[0];
   const row = values[rowNumber - 1];
-  let shopSheetUrl = extractUrlFromCell(master.getRange(rowNumber, shippingCol + 1));
-  if (!shopSheetUrl && fallbackCol >= 0) {
-    const fallback = String(row[fallbackCol] || "").trim();
-    if (/^https:\/\/docs\.google\.com\/spreadsheets\/(?:u\/\d+\/)?d\/[\w-]+(?:[/?#]|$)/i.test(fallback)) {
-      shopSheetUrl = fallback;
-    }
-  }
+  const shopSheetUrl = readShopMasterShippingUrl_(master, row, rowNumber, columns);
 
   const rawGroup = String(row[1] || "").trim();
   return {
     shopName: target,
-    sheetShopName: String(row[shopCol] || "").trim(),
+    sheetShopName: String(row[columns.shop] || "").trim(),
     shopSheetUrl,
     notifyGroupId: /^[CR][0-9a-f]{32}$/i.test(rawGroup) ? rawGroup : "",
-    issue: shopSheetUrl ? "" : "店舗マスタ" + rowNumber + "行目の「発送シート」からURLを取得できません"
+    issue: shopSheetUrl ? "" : "店舗マスタ" + rowNumber + "行目のG列と「発送シート」からURLを取得できません"
   };
 }
 
@@ -1019,6 +1033,7 @@ function resolveShopInfo(ss, groupId) {
     const lastRow = masterSheet.getLastRow();
     if (lastRow > 1) {
       const values = masterSheet.getRange(1, 1, lastRow, Math.max(masterSheet.getLastColumn(), 7)).getValues();
+      const columns = readShopMasterColumns_(values[0]);
       for (let i = 1; i < values.length; i++) {
         const rowShop      = String(values[i][0] || "").trim();
         const rowGroupName = String(values[i][2] || "").trim();
@@ -1026,7 +1041,7 @@ function resolveShopInfo(ss, groupId) {
                         || values[i][0] === groupId;
         if (isMatch) {
           if (rowShop) shopName = rowShop;
-          shopSheetUrl = extractUrlFromCell(masterSheet.getRange(i + 1, 6));
+          shopSheetUrl = readShopMasterShippingUrl_(masterSheet, values[i], i + 1, columns);
           break;
         }
       }
