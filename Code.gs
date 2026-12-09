@@ -357,11 +357,12 @@ function migratePendingColumns() {
  * @param {Spreadsheet} ss
  * @param {Sheet} pendingSheet
  * @param {string} requestId
- * @param {string} selectedAddress  確定した住所文字列
+ * @param {{address: string, postalCode?: string, phone?: string}|string} selectedAddress 確定した発送先
  * @returns {{ success: boolean, message: string }}
  */
 function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
   const cfg  = getConfig();
+  const destination = typeof selectedAddress === "string" ? { address: selectedAddress } : selectedAddress || {};
   const lock = LockService.getScriptLock();
   try { lock.waitLock(10000); }
   catch (e) { return { success: false, message: "ロック取得に失敗しました。もう一度試してください。" }; }
@@ -470,7 +471,9 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
       }));
 
       const data = {
-        creatorId, realName, address: manufacturerText_(selectedAddress),
+        creatorId, realName, address: manufacturerText_(destination.address),
+        postalCode: manufacturerText_(destination.postalCode),
+        phone: manufacturerText_(destination.phone),
         products,
         approvedAt: approvedAt  // 承認日時（yyyy/MM/dd HH:mm）
       };
@@ -513,7 +516,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
 
     return {
       success: true,
-      message: "✅ 転記・通知が完了しました！\n" + resultsSummary.join("\n") + "\n住所: " + selectedAddress
+      message: "✅ 転記・通知が完了しました！\n" + resultsSummary.join("\n") + "\n住所: " + formatDeliveryAddress_(destination)
     };
 
   } finally {
@@ -809,7 +812,7 @@ function checkAndSendReminders() {
 
 /**
  * 住所シートから一致する住所を「全件」収集して返す
- * @returns {{ isFound: boolean, address?: string, multiple?: boolean, candidates?: {label:string, address:string}[] }}
+ * @returns {{isFound: boolean, address?: string, postalCode?: string, phone?: string, multiple?: boolean, candidates?: Object[]}}
  */
 function lookupAddress(ss, creatorId, realName, addressConfirmed) {
   if (!addressConfirmed) {
@@ -821,24 +824,22 @@ function lookupAddress(ss, creatorId, realName, addressConfirmed) {
   if (!sheet) sheet = ss.getSheetByName("住所管理シート");
   if (!sheet) return { isFound: false, address: "住所シートが見つかりません" };
 
-  const values = sheet.getDataRange().getValues();
+  const values = sheet.getDataRange().getDisplayValues();
   if (values.length <= 1) return { isFound: false, address: "住所データなし" };
 
-  const headerRow = values[0];
-  let idCol = -1, nameCol = -1, zipCol = -1, addrCol = -1;
-
-  for (let c = 0; c < headerRow.length; c++) {
-    const h = String(headerRow[c] || "").replace(/[\s\u3000]/g, "").toLowerCase();
-    if      (idCol   === -1 && (h === "id" || h.includes("id") || h.includes("アカウント"))) idCol   = c;
-    else if (nameCol === -1 && (h === "名前" || h === "氏名" || h.includes("クリエイター名"))) nameCol = c;
-    else if (zipCol  === -1 && (h === "郵便番号" || h.includes("〒") || h.includes("郵便")))  zipCol  = c;
-    else if (addrCol === -1 && (h === "住所" || h.includes("お届け先")))                       addrCol = c;
+  const headers = values[0].map(normalizeShippingHeader_);
+  let idCol = headers.indexOf("id");
+  if (idCol === -1) {
+    idCol = headers.findIndex(header => /^(?:tiktok|クリエイター|アカウント|ユーザー)id$/.test(header));
   }
-
-  if (idCol   === -1) idCol   = 3;
-  if (nameCol === -1) nameCol = 5;
-  if (zipCol  === -1) zipCol  = 6;
-  if (addrCol === -1) addrCol = 7;
+  if (idCol === -1) idCol = headers.indexOf("アカウント名");
+  const nameCol = headers.findIndex(header => /^(?:お?名前|氏名|宛名|クリエイター名)$/.test(header));
+  const addressCol = headers.findIndex(header => /^(?:(?:お?届け先|発送先|配送先)(?:住所)?|住所)$/.test(header));
+  const postalCol = headers.findIndex(isPostalCodeHeader_);
+  const phoneCol = headers.findIndex(isPhoneHeader_);
+  if (addressCol < 0 || (idCol < 0 && nameCol < 0)) {
+    return { isFound: false, address: "住所シートの1行目に「住所」と「ID」または「名前」の見出しが必要です。" };
+  }
 
   const targetId   = String(creatorId || "").trim().toLowerCase().replace(/^@/, "");
   const targetName = String(realName  || "").trim().replace(/[\s\u3000]/g, "");
@@ -852,27 +853,45 @@ function lookupAddress(ss, creatorId, realName, addressConfirmed) {
                     (targetName && rowName && rowName === targetName);
     if (!matched) continue;
 
-    const rawZip  = String(values[i][zipCol]  || "").trim();
-    const rawAddr = String(values[i][addrCol] || "").trim();
-    if (!rawAddr && !rawZip) continue; // 住所が空の行はスキップ
-
-    let fullAddress = rawAddr;
-    if (rawZip && !rawAddr.includes(rawZip)) {
-      fullAddress = (rawZip.startsWith("〒") ? rawZip : "〒" + rawZip) + " " + rawAddr;
-    }
+    const address = String(values[i][addressCol] || "").trim();
+    if (!address) continue;
     // ラベル（表示名）はシート行番号付きで区別できるようにする
     const displayName = String(values[i][nameCol] || "").trim() || creatorId || "不明";
-    candidates.push({ label: displayName + "（" + (i + 1) + "行目）", address: fullAddress.trim() });
+    candidates.push({
+      label: displayName + "（" + (i + 1) + "行目）",
+      address,
+      postalCode: String(values[i][postalCol] || "").trim(),
+      phone: String(values[i][phoneCol] || "").trim()
+    });
   }
 
   if (candidates.length === 0) {
     return { isFound: false, address: "シート未登録（個人チャットで確認）" };
   }
   if (candidates.length === 1) {
-    return { isFound: true, address: candidates[0].address };
+    return { isFound: true, ...candidates[0] };
   }
   // 複数ヒット → 選択が必要
   return { isFound: true, multiple: true, candidates: candidates };
+}
+
+function formatDeliveryAddress_(destination) {
+  const address = destination.address || "";
+  const postalCode = destination.postalCode || "";
+  if (!postalCode || address.includes(postalCode)) return address;
+  return (postalCode.startsWith("〒") ? postalCode : "〒" + postalCode) + " " + address;
+}
+
+function normalizeShippingHeader_(value) {
+  return String(value || "").normalize("NFKC").replace(/\s/g, "").toLowerCase();
+}
+
+function isPostalCodeHeader_(header) {
+  return /^(?:お?届け先|発送先|配送先)?(?:〒|郵便番号|郵便|zip(?:code)?|postalcode|postcode)$/.test(header);
+}
+
+function isPhoneHeader_(header) {
+  return /^(?:お?届け先|発送先|配送先|連絡先)?(?:電話(?:番号)?|携帯(?:電話)?番号|tel\.?|phone(?:number)?)$/.test(header);
 }
 
 // =============================================
@@ -1064,7 +1083,7 @@ function formatShortDateMD(dateInput) {
  */
 function detectShopSheetColumns(headerRow) {
   const cols = {
-    dateCol: -1, creatorCol: -1, nameCol: -1, addrCol: -1,
+    dateCol: -1, creatorCol: -1, nameCol: -1, addrCol: -1, postalCol: -1, phoneCol: -1,
     prodCol: -1, urlCol: -1, varCol: -1, detailCol: -1
   };
   if (!headerRow || !headerRow.length) return cols;
@@ -1072,8 +1091,16 @@ function detectShopSheetColumns(headerRow) {
   let fallbackDateCol = -1;
   let fallbackUrlCol = -1;
   headerRow.forEach((h, c) => {
-    const hh = String(h || "").replace(/[\s\u3000]/g, "").toLowerCase();
+    const hh = normalizeShippingHeader_(h);
     if (!hh) return;
+    if (isPostalCodeHeader_(hh)) {
+      if (cols.postalCol === -1) cols.postalCol = c;
+      return;
+    }
+    if (isPhoneHeader_(hh)) {
+      if (cols.phoneCol === -1) cols.phoneCol = c;
+      return;
+    }
 
     // 具体的な依頼・承認・受付系の日付列を優先し、単独の「日」は「発送日」等に奪われないよう後順位にする
     if (cols.dateCol === -1 && (
@@ -1198,55 +1225,70 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       targetSheet = monthly.sheet || sheets.find(sheet => /発送/.test(sheet.getName().replace(/[\s\u3000]/g, ""))) || sheets[0];
     }
 
-    const values   = targetSheet.getDataRange().getValues();
-    const dateStr  = formatShortDateMD(data.approvedAt);
-    const startRow = targetSheet.getLastRow() + 1;
+    const lastColumn = targetSheet.getLastColumn();
+    const headers = lastColumn > 0 ? targetSheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0] : [];
+    const newHeaders = lastColumn > 0 ? [] : [
+      "依頼日", "クリエイターID", "氏名", "住所", "商品名", "商品リンク",
+      "バリエーション", "備考", "郵便番号", "電話番号"
+    ];
+    const cols = detectShopSheetColumns(lastColumn > 0 ? headers : newHeaders);
+    if (Object.values(cols).every(column => column === -1)) {
+      return {
+        success: false,
+        error: "発送シートの1行目から転記先の項目を判別できません。",
+        pendingStatus: "《要対応》発送シートの見出し要確認"
+      };
+    }
+    for (const [key, heading, needed] of [
+      ["urlCol", "商品リンク", true],
+      ["postalCol", "郵便番号", Boolean(data.postalCode)],
+      ["phoneCol", "電話番号", Boolean(data.phone)]
+    ]) {
+      if (needed && cols[key] === -1) {
+        cols[key] = lastColumn + newHeaders.length;
+        newHeaders.push(heading);
+      }
+    }
+    const rowLen = lastColumn + newHeaders.length;
+    const maxColumns = targetSheet.getMaxColumns();
+    if (rowLen > maxColumns) targetSheet.insertColumnsAfter(maxColumns, rowLen - maxColumns);
+    if (newHeaders.length) {
+      targetSheet.getRange(1, lastColumn + 1, 1, newHeaders.length).setValues([newHeaders]);
+    }
+    const dateStr = formatShortDateMD(data.approvedAt);
+    const startRow = Math.max(targetSheet.getLastRow() + 1, 2);
 
     let products = data.products;
     if (!products || !Array.isArray(products) || products.length === 0) {
       products = [{ name: data.productName || "指定なし", url: "", variation: "-", details: "-" }];
     }
 
-    const cols = values.length >= 1 ? detectShopSheetColumns(values[0]) : detectShopSheetColumns([]);
-    const hasMap = Object.keys(cols).some(k => cols[k] !== -1);
-    if (hasMap && cols.urlCol === -1) {
-      cols.urlCol = targetSheet.getLastColumn();
-      if (cols.urlCol >= targetSheet.getMaxColumns()) targetSheet.insertColumnsAfter(targetSheet.getMaxColumns(), 1);
-      targetSheet.getRange(1, cols.urlCol + 1).setValue("商品リンク");
-    }
-    const maxMatchedCol = Math.max(
-      cols.dateCol, cols.creatorCol, cols.nameCol, cols.addrCol,
-      cols.prodCol, cols.urlCol, cols.varCol, cols.detailCol
-    );
-    const rowLen = Math.max(targetSheet.getLastColumn(), maxMatchedCol + 1, 1);
-
     const outputRows = products.map(p => {
-      if (hasMap) {
-        const row = new Array(rowLen).fill("");
-        if (cols.dateCol    !== -1) row[cols.dateCol]    = dateStr;
-        if (cols.creatorCol !== -1) row[cols.creatorCol] = data.creatorId || "";
-        if (cols.nameCol    !== -1) row[cols.nameCol]    = data.realName  || "";
-        if (cols.addrCol    !== -1) row[cols.addrCol]    = data.address   || "";
-        if (cols.prodCol    !== -1) row[cols.prodCol]    = p.name         || "";
-        if (cols.urlCol     !== -1) row[cols.urlCol]     = p.url          || "-";
-        if (cols.varCol     !== -1) row[cols.varCol]     = p.variation    || "-";
-        if (cols.detailCol  !== -1) row[cols.detailCol]  = p.details      || "-";
-        return row.map(sheetLiteral_);
-      }
-      return [dateStr, data.creatorId || "", data.realName || "", data.address || "", p.name || "", p.url || "-", p.variation || "-", p.details || "-"].map(sheetLiteral_);
+      const row = new Array(rowLen).fill("");
+      if (cols.dateCol    !== -1) row[cols.dateCol]    = dateStr;
+      if (cols.creatorCol !== -1) row[cols.creatorCol] = data.creatorId  || "";
+      if (cols.nameCol    !== -1) row[cols.nameCol]    = data.realName   || "";
+      if (cols.addrCol    !== -1) row[cols.addrCol]    = data.address    || "";
+      if (cols.postalCol  !== -1) row[cols.postalCol]  = data.postalCode || "";
+      if (cols.phoneCol   !== -1) row[cols.phoneCol]   = data.phone      || "";
+      if (cols.prodCol    !== -1) row[cols.prodCol]    = p.name          || "";
+      if (cols.urlCol     !== -1) row[cols.urlCol]     = p.url           || "-";
+      if (cols.varCol     !== -1) row[cols.varCol]     = p.variation     || "-";
+      if (cols.detailCol  !== -1) row[cols.detailCol]  = p.details       || "-";
+      return row.map(sheetLiteral_);
     });
     const outputEnd = startRow + outputRows.length - 1;
     if (outputEnd > targetSheet.getMaxRows()) {
       targetSheet.insertRowsAfter(targetSheet.getMaxRows(), outputEnd - targetSheet.getMaxRows());
     }
-    if (outputRows[0].length > targetSheet.getMaxColumns()) {
-      targetSheet.insertColumnsAfter(targetSheet.getMaxColumns(), outputRows[0].length - targetSheet.getMaxColumns());
+    for (const column of [cols.postalCol, cols.phoneCol]) {
+      if (column !== -1) targetSheet.getRange(startRow, column + 1, outputRows.length, 1).setNumberFormat("@");
     }
     targetSheet.getRange(startRow, 1, outputRows.length, outputRows[0].length).setValues(outputRows);
 
     const endRow = targetSheet.getLastRow();
     // 転記先の列が元々yyyy/MM/dd形式等にフォーマットされていても「10/10」形式で表示されるようにする
-    const writtenDateCol = hasMap ? cols.dateCol : 0;
+    const writtenDateCol = cols.dateCol;
     if (writtenDateCol !== -1 && endRow >= startRow) {
       try {
         targetSheet.getRange(startRow, writtenDateCol + 1, endRow - startRow + 1, 1).setNumberFormat("M/d");
@@ -1419,12 +1461,12 @@ function approveSelectedRow() {
       "承認の確認",
       "以下の内容で転記・LINE通知を行います。よろしいですか？\n\n" +
       "■ ブランド: " + shopLabel + "\n" +
-      "■ お届け先: " + addressResult.address,
+      "■ お届け先: " + formatDeliveryAddress_(addressResult),
       ui.ButtonSet.YES_NO
     );
     if (ans !== ui.Button.YES) return;
 
-    const result = executeApproval(ss, activeSheet, requestId, addressResult.address);
+    const result = executeApproval(ss, activeSheet, requestId, addressResult);
     ui.alert(result.success ? "✅ 完了" : "❌ エラー", result.message, ui.ButtonSet.OK);
     return;
   }
@@ -1452,14 +1494,15 @@ function htmlEscape(str) {
  */
 function showAddressPickerDialog(requestId, candidates) {
   // 候補データをHTMLに直接埋め込む（ScriptPropertiesなし）
-  const candidatesJson = JSON.stringify(candidates);
+  const candidatesJson = JSON.stringify(candidates).replace(/</g, "\\u003c");
+  const requestIdJson = JSON.stringify(requestId).replace(/</g, "\\u003c");
 
   const optionsHtml = candidates.map((c, i) =>
     '<label style="display:block;margin:10px 0;cursor:pointer;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;" ' +
     'onmouseover="this.style.background=\'#eff6ff\'" onmouseout="this.style.background=\'#fff\'">' +
     '<input type="radio" name="addr" value="' + i + '" style="margin-right:8px;">' +
     '<strong style="font-size:13px;">' + htmlEscape(c.label) + '</strong><br>' +
-    '<span style="color:#555;font-size:12px;padding-left:20px;display:block;margin-top:2px;">' + htmlEscape(c.address) + '</span>' +
+    '<span style="color:#555;font-size:12px;padding-left:20px;display:block;margin-top:2px;">' + htmlEscape(formatDeliveryAddress_(c)) + '</span>' +
     '</label>'
   ).join("");
 
@@ -1488,7 +1531,7 @@ function showAddressPickerDialog(requestId, candidates) {
     '  var sel = document.querySelector("input[name=addr]:checked");' +
     '  if (!sel) { document.getElementById("msg").textContent = "住所を選択してください。"; return; }' +
     '  var idx = parseInt(sel.value);' +
-    '  var addr = CANDIDATES[idx].address;' +
+    '  var destination = CANDIDATES[idx];' +
     '  document.querySelectorAll("button").forEach(function(b){b.disabled=true;});' +
     '  document.getElementById("msg").style.color = "#64748b";' +
     '  document.getElementById("msg").textContent = "処理中...";' +
@@ -1502,7 +1545,7 @@ function showAddressPickerDialog(requestId, candidates) {
     '      document.querySelectorAll("button").forEach(function(b){b.disabled=false;});' +
     '      document.getElementById("msg").textContent = "";' +
     '    })' +
-    '    .doFinalApproval("' + requestId + '", addr);' +
+    '    .doFinalApproval(' + requestIdJson + ', destination);' +
     '}' +
     '<\/script>' +
     '</body></html>'
@@ -1512,9 +1555,9 @@ function showAddressPickerDialog(requestId, candidates) {
 }
 
 /**
- * 住所選択ポップアップから呼ばれる。選択した住所文字列を直接受け取って承認処理を実行する。
+ * 住所選択ポップアップから呼ばれる。選択した発送先で承認処理を実行する。
  * @param {string} requestId
- * @param {string} selectedAddress  ユーザーが選んだ住所の文字列
+ * @param {{address: string, postalCode?: string, phone?: string}|string} selectedAddress ユーザーが選んだ発送先
  * @returns {{ success: boolean, message: string }}
  */
 function doFinalApproval(requestId, selectedAddress) {
