@@ -1132,7 +1132,7 @@ function formatShortDateMD(dateInput) {
 }
 
 /**
- * 転記先シートの1行目ヘッダーから各項目に対応する列インデックス（0始まり）を判定する。
+ * 転記先シートの見出しから各項目に対応する列インデックス（0始まり）を判定する。
  * 判定順を明確にし、「商品URL」が「商品名」に、「お届け先氏名」が「住所」に誤マッチするのを防ぐ。
  */
 function detectShopSheetColumns(headerRow) {
@@ -1208,6 +1208,28 @@ function detectShopSheetColumns(headerRow) {
   return cols;
 }
 
+/** 説明文や既存データより、既知の見出し語がそろう行を優先する。 */
+function findShippingHeader_(rows) {
+  const commonLabels = /^(?:発送依頼日|依頼日|申請日|承認日|受付日|日付|日|date|商品名|商品|商品url|商品リンク|producturl|url|リンク|バリエーション|カラー|サイズ|規格|備考|詳細|要望|ご要望|詳細・ご要望|クリエイター(?:名|id)?|(?:tiktok)?アカウント(?:名|id)?|tiktok(?:名|id)?|id|(?:お?届け先|発送先|配送先)?(?:氏名|お?名前|宛名|ご?住所|お?届け先))$/;
+  let best = null;
+  rows.forEach((headers, index) => {
+    const columns = detectShopSheetColumns(headers);
+    const matched = Object.values(columns).filter(column => column >= 0);
+    if (!matched.length) return;
+
+    const labelCount = matched.filter(column => {
+      const label = normalizeShippingHeader_(headers[column]).replace(/\*+$/, "").replace(/\([^()]*\)$|※.*$/, "");
+      return commonLabels.test(label) || isPostalCodeHeader_(label) || isPhoneHeader_(label);
+    }).length;
+    if (!labelCount && index > 0) return;
+
+    if (!best || labelCount > best.labelCount || (labelCount === best.labelCount && matched.length > best.matchedCount)) {
+      best = { headers, columns, row: index + 1, labelCount, matchedCount: matched.length };
+    }
+  });
+  return best;
+}
+
 /** 「2・3月」と「2〜4月」のような月別タブが対象とする月を取り出す。 */
 function parseShippingSheetMonths_(monthLabel) {
   const months = [];
@@ -1279,18 +1301,26 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       targetSheet = monthly.sheet || sheets.find(sheet => /発送/.test(sheet.getName().replace(/[\s\u3000]/g, ""))) || sheets[0];
     }
 
+    const spreadsheetTitle = shopSS.getName();
+    const sheetTitle = targetSheet.getName();
     const lastColumn = targetSheet.getLastColumn();
-    const headers = lastColumn > 0 ? targetSheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0] : [];
-    const cols = detectShopSheetColumns(headers);
-    if (Object.values(cols).every(column => column === -1)) {
+    const lastRow = targetSheet.getLastRow();
+    const headerRowCount = Math.min(lastRow, 10);
+    const preview = headerRowCount && lastColumn
+      ? targetSheet.getRange(1, 1, headerRowCount, lastColumn).getDisplayValues()
+      : [];
+    const header = findShippingHeader_(preview);
+    if (!header) {
       return {
         success: false,
-        error: "発送シートの1行目から転記先の項目を判別できません。",
+        error: "「" + spreadsheetTitle + "」の「" + sheetTitle + "」タブで、1〜10行目に転記先の見出しを見つけられませんでした。",
         pendingStatus: "《要対応》発送シートの見出し要確認"
       };
     }
+
+    const { headers, columns: cols } = header;
     const dateStr = formatShortDateMD(data.approvedAt);
-    const startRow = Math.max(targetSheet.getLastRow() + 1, 2);
+    const startRow = Math.max(lastRow, header.row) + 1;
 
     let products = data.products;
     if (!products || !Array.isArray(products) || products.length === 0) {
@@ -1321,8 +1351,6 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
         pendingStatus: "《要対応》転記できる項目なし"
       };
     }
-    const spreadsheetTitle = shopSS.getName();
-    const sheetTitle = targetSheet.getName();
     const outputEnd = startRow + outputRows.length - 1;
     if (outputEnd > targetSheet.getMaxRows()) {
       targetSheet.insertRowsAfter(targetSheet.getMaxRows(), outputEnd - targetSheet.getMaxRows());
