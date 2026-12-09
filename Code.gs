@@ -1050,10 +1050,40 @@ function resolveShopInfo(ss, groupId) {
 
 function extractUrlFromCell(cellRange) {
   if (!cellRange) return null;
-  try { const link = cellRange.getRichTextValue()?.getLinkUrl(); if (link) return link; } catch (e) {}
-  try { const m = cellRange.getFormula().match(/HYPERLINK\(\s*"([^"]+)"/i); if (m) return m[1]; } catch (e) {}
-  const val = String(cellRange.getValue() || "").trim();
-  return val.startsWith("http") ? val : null;
+  try {
+    const richTextUrl = cellRange.getRichTextValue()?.getLinkUrl();
+    if (richTextUrl) return richTextUrl;
+  } catch (error) {
+    // Continue with the formula, cell value, or Sheets API.
+  }
+
+  const formula = cellRange.getFormula();
+  const literalUrl = formula.match(/^=\s*HYPERLINK\(\s*"([^"]+)"\s*[,;)]/i)?.[1];
+  if (literalUrl) return literalUrl;
+
+  const value = String(cellRange.getValue() || "").trim();
+  const plainUrl = /^https?:\/\//i.test(value) ? value : null;
+  if (!formula && plainUrl) return plainUrl;
+  if (!formula && !value && cellRange.isBlank()) return null;
+
+  try {
+    const sheet = cellRange.getSheet();
+    const quotedName = "'" + sheet.getName().replace(/'/g, "''") + "'";
+    const response = Sheets.Spreadsheets.get(sheet.getParent().getId(), {
+      ranges: [quotedName + "!" + cellRange.getA1Notation()],
+      fields: "sheets(data(rowData(values(hyperlink,chipRuns(chip(richLinkProperties(uri))))))"
+    });
+    const cell = response.sheets?.[0]?.data?.[0]?.rowData?.[0]?.values?.[0];
+    const urls = new Set((cell?.chipRuns || []).map(run => run.chip?.richLinkProperties?.uri).filter(Boolean));
+    if (cell?.hyperlink) urls.add(cell.hyperlink);
+    if (urls.size > 1) return null;
+    if (urls.size === 1) return urls.values().next().value;
+  } catch (error) {
+    console.warn("Could not read the shipping link from the Sheets API.");
+  }
+
+  // A HYPERLINK label can contain a URL different from the link target.
+  return /\bHYPERLINK\s*\(/i.test(formula) ? null : plainUrl;
 }
 
 // =============================================
