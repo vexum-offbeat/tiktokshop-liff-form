@@ -1227,33 +1227,13 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
 
     const lastColumn = targetSheet.getLastColumn();
     const headers = lastColumn > 0 ? targetSheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0] : [];
-    const newHeaders = lastColumn > 0 ? [] : [
-      "依頼日", "クリエイターID", "氏名", "住所", "商品名", "商品リンク",
-      "バリエーション", "備考", "郵便番号", "電話番号"
-    ];
-    const cols = detectShopSheetColumns(lastColumn > 0 ? headers : newHeaders);
+    const cols = detectShopSheetColumns(headers);
     if (Object.values(cols).every(column => column === -1)) {
       return {
         success: false,
         error: "発送シートの1行目から転記先の項目を判別できません。",
         pendingStatus: "《要対応》発送シートの見出し要確認"
       };
-    }
-    for (const [key, heading, needed] of [
-      ["urlCol", "商品リンク", true],
-      ["postalCol", "郵便番号", Boolean(data.postalCode)],
-      ["phoneCol", "電話番号", Boolean(data.phone)]
-    ]) {
-      if (needed && cols[key] === -1) {
-        cols[key] = lastColumn + newHeaders.length;
-        newHeaders.push(heading);
-      }
-    }
-    const rowLen = lastColumn + newHeaders.length;
-    const maxColumns = targetSheet.getMaxColumns();
-    if (rowLen > maxColumns) targetSheet.insertColumnsAfter(maxColumns, rowLen - maxColumns);
-    if (newHeaders.length) {
-      targetSheet.getRange(1, lastColumn + 1, 1, newHeaders.length).setValues([newHeaders]);
     }
     const dateStr = formatShortDateMD(data.approvedAt);
     const startRow = Math.max(targetSheet.getLastRow() + 1, 2);
@@ -1264,7 +1244,7 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
     }
 
     const outputRows = products.map(p => {
-      const row = new Array(rowLen).fill("");
+      const row = new Array(lastColumn).fill("");
       if (cols.dateCol    !== -1) row[cols.dateCol]    = dateStr;
       if (cols.creatorCol !== -1) row[cols.creatorCol] = data.creatorId  || "";
       if (cols.nameCol    !== -1) row[cols.nameCol]    = data.realName   || "";
