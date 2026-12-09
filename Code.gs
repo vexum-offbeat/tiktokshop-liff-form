@@ -423,7 +423,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
       // 店舗外部発送シートへ転記
       const shopWriteRes = appendToShopExternalSheet(shopSheetUrl, data);
       if (!shopWriteRes || !shopWriteRes.success) {
-        const errMsg = "《要対応》店舗シート書き込み失敗（権限/URL確認）";
+        const errMsg = shopWriteRes?.pendingStatus || "《要対応》店舗シート書き込み失敗（権限/URL確認）";
         groupItems.forEach(it => updatePendingStatus(pendingSheet, it.row.rowIndex, errMsg));
         failedMessages.push("[" + shopName + "] " + (shopWriteRes ? shopWriteRes.error : "書き込み失敗"));
         return;
@@ -450,7 +450,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress) {
     if (failedMessages.length > 0) {
       return {
         success: false,
-        message: "一部の店舗シートへの書き込みに失敗しました。権限やURLを確認してください。\n" +
+        message: "一部の店舗シートへの書き込みに失敗しました。\n" +
                  failedMessages.join("\n") +
                  (resultsSummary.length > 0 ? "\n\n成功分:\n" + resultsSummary.join("\n") : "")
       };
@@ -1157,6 +1157,57 @@ function detectShopSheetColumns(headerRow) {
   return cols;
 }
 
+/** 「2・3月」と「2〜4月」のような月別タブが対象とする月を取り出す。 */
+function parseShippingSheetMonths_(monthLabel) {
+  const months = [];
+  for (const part of monthLabel.split(/[・、,/.·&]/)) {
+    const match = /^(\d{1,2})(?:月?[~〜-](\d{1,2}))?月?$/.exec(part);
+    if (!match) return [];
+
+    const first = Number(match[1]);
+    const last = Number(match[2] || match[1]);
+    if (first < 1 || last > 12 || last < first) return [];
+    for (let month = first; month <= last; month++) months.push(month);
+  }
+  return months;
+}
+
+/** 月別タブから承認月以前の直近を探す。年のないタブは承認年として扱う。 */
+function findMonthlyShippingSheet_(sheets, approvedAt) {
+  const approvalDate = /^(\d{4})\/(\d{1,2})\//.exec(approvedAt) ||
+    /^(\d{4})\/(\d{1,2})\//.exec(Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy/MM/dd"));
+  const approvalYear = Number(approvalDate[1]);
+  const approvalMonth = approvalYear * 12 + Number(approvalDate[2]);
+  let hasMonthlySheets = false;
+  let bestSheet = null;
+  let bestMonth = -Infinity;
+  let bestIsSingle = false;
+
+  for (const sheet of sheets) {
+    const name = sheet.getName().normalize("NFKC").replace(/\s/g, "");
+    const match = /^(?:(\d{4})年)?(.+月)(?:分)?$/.exec(name);
+    if (!match) continue;
+
+    const months = parseShippingSheetMonths_(match[2]);
+    if (!months.length) continue;
+    hasMonthlySheets = true;
+
+    const sheetYear = Number(match[1] || approvalYear);
+    const eligibleMonths = months.map(month => sheetYear * 12 + month).filter(month => month <= approvalMonth);
+    if (!eligibleMonths.length) continue;
+
+    const latestMonth = Math.max(...eligibleMonths);
+    const isSingle = months.length === 1;
+    if (latestMonth > bestMonth || (latestMonth === bestMonth && isSingle && !bestIsSingle)) {
+      bestSheet = sheet;
+      bestMonth = latestMonth;
+      bestIsSingle = isSingle;
+    }
+  }
+
+  return { sheet: bestSheet, hasMonthlySheets };
+}
+
 function appendToShopExternalSheet(shopSheetUrl, data) {
   if (!shopSheetUrl) return null;
   try {
@@ -1164,25 +1215,17 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
     const sheets = shopSS.getSheets();
     if (!sheets || sheets.length === 0) return null;
 
-    // タブが複数ある場合、「発送依頼シート」を優先的に探す
-    let targetSheet = null;
-    if (sheets.length > 1) {
-      // 1. 完全一致
-      targetSheet = shopSS.getSheetByName("発送依頼シート");
-      // 2. 部分一致（「発送依頼」や「発送」を含むタブ）
-      if (!targetSheet) {
-        for (let s = 0; s < sheets.length; s++) {
-          const sName = sheets[s].getName().replace(/[\s\u3000]/g, "");
-          if (sName.includes("発送依頼") || sName.includes("発送")) {
-            targetSheet = sheets[s];
-            break;
-          }
-        }
-      }
-    }
-    // 見つからない場合やタブが1つだけの場合は先頭のタブを使用
+    let targetSheet = sheets.find(sheet => sheet.getName() === "発送依頼シート");
     if (!targetSheet) {
-      targetSheet = sheets[0];
+      const monthly = findMonthlyShippingSheet_(sheets, data.approvedAt);
+      if (monthly.hasMonthlySheets && !monthly.sheet) {
+        return {
+          success: false,
+          error: "承認月以前の月別タブが見つかりません。発送シートに対象月のタブを追加してください。",
+          pendingStatus: "《要対応》承認月以前の月別タブなし"
+        };
+      }
+      targetSheet = monthly.sheet || sheets.find(sheet => /発送/.test(sheet.getName().replace(/[\s\u3000]/g, ""))) || sheets[0];
     }
 
     const values   = targetSheet.getDataRange().getValues();
