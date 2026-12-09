@@ -278,13 +278,13 @@ const PENDING_FIELDS = {
   realName: ["氏名", 110],
   addrCheck: ["住所確認", 100],
   prodName: ["商品名", 190],
-  prodUrl: ["商品リンク", 160],
   prodVar: ["希望バリエーション", 130],
   prodDetail: ["商品詳細・ご要望", 180],
   approval: ["✅承認", 70],
   status: ["ステータス", 110],
   approvedAt: ["承認日時", 140],
   shopUrl: ["発送シートURL", 150],
+  prodUrl: ["商品リンク", 160],
   remindDate: ["次回リマインド予定日", 120],
   remindSent: ["リマインド状態", 140],
   affiliateUrl: ["アフィリエイトリンク（社内用）", 240],
@@ -295,6 +295,9 @@ const PENDING_FIELDS = {
   reqId: ["管理番号", 190]
 };
 const PENDING_ORDER = Object.keys(PENDING_FIELDS);
+const PREVIOUS_PENDING_ORDER = PENDING_ORDER.filter(key => key !== "prodUrl")
+  .flatMap(key => key === "prodName" ? [key, "prodUrl"] : [key]);
+const PENDING_RECEIPT_DATE_FORMAT = "MM/dd";
 const LEGACY_PENDING_ORDER = [
   "recvAt", "reqId", "shopName", "creatorId", "realName", "addrCheck", "prodName",
   "prodUrl", "prodVar", "prodDetail", "userId", "groupId", "approval", "approvedAt",
@@ -307,7 +310,7 @@ function readPendingLayout_(sheet, allowPartialMigration = false) {
   const values = sheet.getRange(1, 1, 1, Math.min(width, sheet.getMaxColumns())).getValues()[0];
   const headers = Array.from({ length: width }, (_, index) => String(values[index] ?? "").trim());
   const keys = headers.map(header => PENDING_FIELDS_BY_HEADER.get(header));
-  let order = [LEGACY_PENDING_ORDER, PENDING_ORDER].find(candidate =>
+  let order = [PENDING_ORDER, PREVIOUS_PENDING_ORDER, LEGACY_PENDING_ORDER].find(candidate =>
     headers.every((header, index) => !header || keys[index] === candidate[index])
   );
   if (!order && allowPartialMigration && keys.every(Boolean) && new Set(keys).size === width) {
@@ -331,6 +334,10 @@ function ensurePendingHeaders_(sheet, order, headers = []) {
 function migratePendingColumns() {
   const sheet = getSpreadsheet().getSheetByName(getConfig().SHEET_NAME_PENDING);
   if (!sheet) throw new Error("承認待ちシートが見つかりません。");
+  migratePendingSheet_(sheet);
+}
+
+function migratePendingSheet_(sheet) {
   const lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
@@ -344,10 +351,43 @@ function migratePendingColumns() {
       currentOrder.splice(source, 1);
       currentOrder.splice(index, 0, key);
     });
-    SpreadsheetApp.flush();
+    formatPendingReceiptDates_(sheet, PENDING_ORDER.indexOf("recvAt") + 1);
   } finally {
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
+}
+
+/** 旧形式の受付日時も、年月日と時刻を保持したまま日付の書式を適用する。 */
+function formatPendingReceiptDates_(sheet, column) {
+  const count = sheet.getLastRow() - 1;
+  if (count < 1) return;
+
+  const range = sheet.getRange(2, column, count, 1);
+  const values = range.getValues();
+  const formulas = range.getFormulas();
+  let start = 0;
+  let dates = [];
+  const dateTimeFormat = "yyyy/MM/dd HH:mm";
+
+  values.concat([[""]]).forEach(([value], index) => {
+    const legacy = !formulas[index]?.[0] && typeof value === "string"
+      ? /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}:\d{2})$/.exec(value)
+      : null;
+    const date = legacy ? new Date(legacy[1] + "-" + legacy[2] + "-" + legacy[3] + "T" + legacy[4] + ":00+09:00") : null;
+    if (date && !isNaN(date.getTime()) && Utilities.formatDate(date, "Asia/Tokyo", dateTimeFormat) === value) {
+      if (!dates.length) start = index + 2;
+      dates.push([date]);
+    } else if (dates.length) {
+      sheet.getRange(start, column, dates.length, 1).setValues(dates);
+      dates = [];
+    }
+  });
+
+  range.setNumberFormat(PENDING_RECEIPT_DATE_FORMAT);
 }
 
 /**
@@ -574,7 +614,7 @@ function appendPendingRecords(ss, data) {
     sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   }
 
-  const now       = Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy/MM/dd HH:mm");
+  const now = new Date();
   const checkText = data.addressConfirmed ? "\u5909\u66f4\u306a\u3057" : "\u5909\u66f4\u3042\u308a/\u521d\u56de";
 
   const layout = readPendingLayout_(sheet);
@@ -617,6 +657,7 @@ function appendPendingRecords(ss, data) {
     const targetRow = findFirstEmptyRowInPending(sheet, columns);
     if (targetRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
     sheet.getRange(targetRow, 1, 1, rowData.length).setValues([rowData]);
+    sheet.getRange(targetRow, columns.recvAt).setNumberFormat(PENDING_RECEIPT_DATE_FORMAT);
     if (!p.url) updatePendingStatus(sheet, columns.status, targetRow, fields.status);
     // 承認列のチェックボックスと書式を保証
     sheet.getRange(targetRow, columns.approval).setDataValidation(
@@ -680,6 +721,7 @@ function formatPendingSheet() {
   // 3. 救出した有効データを2行目から隙間なくきれいに配置！
   if (validDataRows.length > 0) {
     sheet.getRange(2, 1, validDataRows.length, headers.length).setValues(validDataRows);
+    formatPendingReceiptDates_(sheet, columns.recvAt);
   }
 
   // 4. ヘッダー設定
@@ -1457,7 +1499,7 @@ function createJsonResponse(obj) {
 // カスタムメニュー（スプレッドシートを開いたとき）
 // =============================================
 
-function onOpen() {
+function onOpen(e) {
   SpreadsheetApp.getUi()
     .createMenu("発送システム")
     .addItem("✅ チェックした行を一括承認する", "approveCheckedRows")
@@ -1466,6 +1508,24 @@ function onOpen() {
     .addItem("承認待ちシートの列を並べ替える", "migratePendingColumns")
     .addItem("承認待ちシートを整形", "formatPendingSheet")
     .addToUi();
+
+  const spreadsheet = e?.source;
+  if (!spreadsheet) return;
+
+  const cfg = getConfig();
+  if (spreadsheet.getId() !== cfg.SPREADSHEET_ID.trim()) return;
+
+  try {
+    const sheet = spreadsheet.getSheetByName(cfg.SHEET_NAME_PENDING);
+    if (!sheet) return;
+    const layout = readPendingLayout_(sheet);
+    const needsDateFormat = sheet.getLastRow() > 1 &&
+      sheet.getRange(2, layout.columns.recvAt).getNumberFormat() !== PENDING_RECEIPT_DATE_FORMAT;
+    if (layout.order !== PENDING_ORDER || needsDateFormat) migratePendingSheet_(sheet);
+  } catch (error) {
+    Logger.log("承認待ちシートの列移行に失敗しました: " + error.message);
+    spreadsheet.toast("発送システムの「承認待ちシートの列を並べ替える」から再実行できます。", "承認待ちシート");
+  }
 }
 
 // =============================================
