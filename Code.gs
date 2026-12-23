@@ -323,6 +323,11 @@ const PENDING_FIELDS = {
   reqId: ["管理番号", 190]
 };
 const PENDING_ORDER = Object.keys(PENDING_FIELDS);
+const PENDING_TEXT_FIELDS = [
+  "shopName", "creatorId", "realName", "addrCheck", "prodName", "prodVar", "prodDetail",
+  "status", "shopUrl", "prodUrl", "remindSent", "affiliateUrl", "remindAttempt",
+  "userId", "groupId", "reqId"
+];
 const PREVIOUS_PENDING_ORDER = PENDING_ORDER.filter(key => key !== "prodUrl")
   .flatMap(key => key === "prodName" ? [key, "prodUrl"] : [key]);
 const PENDING_RECEIPT_DATE_FORMAT = "MM/dd";
@@ -356,6 +361,14 @@ function ensurePendingHeaders_(sheet, order, headers = []) {
   if (order.some((key, index) => !headers[index])) {
     sheet.getRange(1, 1, 1, order.length).setValues([order.map(key => PENDING_FIELDS[key][0])]);
   }
+}
+
+/** 入力文字列を数値や日付へ自動変換させないよう、書き込む行だけ先に書式設定する。 */
+function formatPendingTextFields_(sheet, columns, startRow, rowCount) {
+  const ranges = PENDING_TEXT_FIELDS.map(key =>
+    sheet.getRange(startRow, columns[key], rowCount, 1).getA1Notation()
+  );
+  sheet.getRangeList(ranges).setNumberFormat("@");
 }
 
 /** 公開中の受付を更新した後に実行する、既存シートの列移行。 */
@@ -724,6 +737,7 @@ function appendPendingRecords(ss, data, addressStatus) {
     const rowData = layout.order.map(key => sheetLiteral_(fields[key] ?? ""));
     const targetRow = findFirstEmptyRowInPending(sheet, columns);
     if (targetRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
+    formatPendingTextFields_(sheet, columns, targetRow, 1);
     // データ行削除後に見出しの白文字や背景が継承されても、通常のデータ行の書式に戻す。
     sheet.getRange(targetRow, 1, 1, rowData.length)
       .setBackground(null)
@@ -781,13 +795,21 @@ function formatPendingSheet() {
   const columns = layout.columns;
   const headers = layout.order.map(key => PENDING_FIELDS[key][0]);
   // 1. 既存の有効データを行番号に関係なく救出（下のほうに飛んだデータも救済）
-  const allValues = sheet.getDataRange().getValues();
+  const dataRangeBeforeFormatting = sheet.getDataRange();
+  const allValues = dataRangeBeforeFormatting.getValues();
+  const allDisplayValues = dataRangeBeforeFormatting.getDisplayValues();
   const validDataRows = [];
   for (let i = 1; i < allValues.length; i++) {
     const row = allValues[i];
     // 受付日時または管理番号が入っていれば有効データとみなす
     if (String(row[columns.recvAt - 1] ?? "").trim() || String(row[columns.reqId - 1] ?? "").trim()) {
-      validDataRows.push(headers.map((_, col) => sheetLiteral_(row[col] ?? "")));
+      validDataRows.push(layout.order.map((key, col) => {
+        const value = row[col] ?? "";
+        // 以前に数値・日付へ変換された文字列項目は、現在の表示内容を残す。
+        const text = PENDING_TEXT_FIELDS.includes(key) && typeof value !== "string"
+          ? allDisplayValues[i][col] : value;
+        return sheetLiteral_(text);
+      }));
     }
   }
 
@@ -798,6 +820,7 @@ function formatPendingSheet() {
 
   // 3. 救出した有効データを2行目から隙間なくきれいに配置！
   if (validDataRows.length > 0) {
+    formatPendingTextFields_(sheet, columns, 2, validDataRows.length);
     sheet.getRange(2, 1, validDataRows.length, headers.length).setValues(validDataRows);
     formatPendingReceiptDates_(sheet, columns.recvAt);
   }
@@ -1700,7 +1723,9 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
     if (outputEnd > targetSheet.getMaxRows()) {
       targetSheet.insertRowsAfter(targetSheet.getMaxRows(), outputEnd - targetSheet.getMaxRows());
     }
-    for (const column of [cols.addrCol, cols.postalCol, cols.phoneCol]) {
+    // 依頼日は日付書式を使い、その他の転記項目はすべて文字列として保持する。
+    for (const column of [cols.creatorCol, cols.nameCol, cols.addrCol, cols.postalCol, cols.phoneCol,
+      cols.prodCol, cols.urlCol, cols.varCol, cols.detailCol]) {
       if (column !== -1) targetSheet.getRange(startRow, column + 1, outputRows.length, 1).setNumberFormat("@");
     }
     targetSheet.getRange(startRow, 1, outputRows.length, outputRows[0].length).setValues(outputRows);
