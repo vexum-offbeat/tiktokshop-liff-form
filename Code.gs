@@ -2028,29 +2028,100 @@ function executeSelectedApprovals_(ss, sheet, jobs) {
 
 const LAST_APPROVAL_CACHE_KEY_ = "last_approval_result_v1";
 const LAST_APPROVAL_CACHE_SECONDS_ = 21600;
+const LAST_APPROVAL_MANIFEST_KEY_ = "last_approval_result_v2_manifest";
+const LAST_APPROVAL_CHUNK_PREFIX_ = "last_approval_result_v2_chunk_";
+const LAST_APPROVAL_CHUNK_SIZE_ = 8000;
+
+function approvalResultDate_(date) {
+  return Utilities.formatDate(date, "Asia/Tokyo", "yyyy/MM/dd HH:mm");
+}
+
+/** 保存済みの結果以外の分割データを自動削除する。ユーザーロック内で呼び出す。 */
+function cleanupLastApprovalChunks_(store, keepPrefix) {
+  try {
+    for (const key of store.getKeys()) {
+      if (key.startsWith(LAST_APPROVAL_CHUNK_PREFIX_) && (!keepPrefix || !key.startsWith(keepPrefix))) {
+        store.deleteProperty(key);
+      }
+    }
+  } catch (error) {
+    Logger.log("承認文面の旧保存データを整理できませんでした。");
+  }
+}
+
+/** 1プロパティの容量制限に収まるよう圧縮・分割し、完成後に参照先を切り替える。 */
+function writeLastApprovalResult_(store, record) {
+  const oldManifest = JSON.parse(store.getProperty(LAST_APPROVAL_MANIFEST_KEY_) || "null");
+  cleanupLastApprovalChunks_(store, oldManifest?.prefix);
+  const blob = Utilities.newBlob(JSON.stringify(record), "application/json");
+  const encoded = Utilities.base64Encode(Utilities.gzip(blob, "approval.json.gz").getBytes());
+  const prefix = LAST_APPROVAL_CHUNK_PREFIX_ + Utilities.getUuid() + "_";
+  const chunks = {};
+  let count = 0;
+  for (let offset = 0; offset < encoded.length; offset += LAST_APPROVAL_CHUNK_SIZE_) {
+    chunks[prefix + count++] = encoded.slice(offset, offset + LAST_APPROVAL_CHUNK_SIZE_);
+  }
+  // 新規保存が途中で失敗しても、前の承認結果を再表示できるようにする。
+  try {
+    store.setProperties(chunks);
+    store.setProperty(LAST_APPROVAL_MANIFEST_KEY_, JSON.stringify({ prefix, count }));
+  } catch (error) {
+    // 書き込みが中断された場合も、有効な参照先だけを残す。
+    const active = JSON.parse(store.getProperty(LAST_APPROVAL_MANIFEST_KEY_) || "null");
+    cleanupLastApprovalChunks_(store, active?.prefix);
+    if (active?.prefix !== prefix) throw error;
+  }
+  cleanupLastApprovalChunks_(store, prefix);
+  try {
+    CacheService.getUserCache()?.remove(LAST_APPROVAL_CACHE_KEY_);
+  } catch (error) {
+    // 旧キャッシュは最長6時間で消えるため、永続保存の成功には影響しない。
+  }
+}
+
+/** 旧版の一時保存が残っていれば、初回の再表示またはコピー時に引き継ぐ。 */
+function readLastApprovalResult_(store) {
+  const properties = store.getProperties();
+  const manifest = properties[LAST_APPROVAL_MANIFEST_KEY_];
+  if (manifest) {
+    const { prefix, count } = JSON.parse(manifest);
+    if (!prefix?.startsWith(LAST_APPROVAL_CHUNK_PREFIX_) || !Number.isInteger(count) || count < 1) {
+      throw new Error("承認文面の保存情報が不正です。");
+    }
+    const chunks = [];
+    for (let i = 0; i < count; i++) {
+      const chunk = properties[prefix + i];
+      if (!chunk) throw new Error("承認文面の保存データが不足しています。");
+      chunks.push(chunk);
+    }
+    const blob = Utilities.newBlob(Utilities.base64Decode(chunks.join("")), "application/gzip");
+    return JSON.parse(Utilities.ungzip(blob).getDataAsString("UTF-8"));
+  }
+
+  const cached = CacheService.getUserCache()?.get(LAST_APPROVAL_CACHE_KEY_);
+  const legacy = cached ? JSON.parse(cached) : null;
+  if (!legacy?.result?.shopNotifications?.length || !(legacy.expiresAt > Date.now())) return null;
+  legacy.result.approvedAt = approvalResultDate_(new Date(legacy.expiresAt - LAST_APPROVAL_CACHE_SECONDS_ * 1000));
+  const record = { result: legacy.result, skippedMessage: legacy.skippedMessage || "" };
+  writeLastApprovalResult_(store, record);
+  return record;
+}
 
 function saveLastApprovalResult_(result, skippedMessage) {
   // 転記やチャット用文面が1件も作れなかった承認では、前回の文面を保持する。
   if (!result?.shopNotifications?.length) return false;
+  result.approvedAt = approvalResultDate_(new Date());
+  result.reopenAvailable = false;
   const lock = LockService.getUserLock();
   if (!lock.tryLock(5000)) return false;
   try {
-    const cache = CacheService.getUserCache();
-    if (!cache) return false;
     result.approvalResultId = Utilities.getUuid();
     result.reopenAvailable = true;
-    const record = {
-      result,
-      skippedMessage: skippedMessage || "",
-      expiresAt: Date.now() + LAST_APPROVAL_CACHE_SECONDS_ * 1000
-    };
-    cache.put(LAST_APPROVAL_CACHE_KEY_, JSON.stringify(record), LAST_APPROVAL_CACHE_SECONDS_);
-    const saved = JSON.parse(cache.get(LAST_APPROVAL_CACHE_KEY_) || "null");
-    if (saved?.result?.approvalResultId !== result.approvalResultId) throw new Error("再表示用キャッシュを確認できません");
+    writeLastApprovalResult_(PropertiesService.getUserProperties(), { result, skippedMessage: skippedMessage || "" });
     return true;
   } catch (error) {
     result.reopenAvailable = false;
-    Logger.log("saveLastApprovalResult_ skip: " + error.message);
+    Logger.log("承認文面を保存できませんでした。");
     return false;
   } finally {
     lock.releaseLock();
@@ -2059,36 +2130,46 @@ function saveLastApprovalResult_(result, skippedMessage) {
 
 function reopenLastApprovalResult() {
   const ui = SpreadsheetApp.getUi();
-  let parsed;
-  try {
-    const cached = CacheService.getUserCache()?.get(LAST_APPROVAL_CACHE_KEY_);
-    if (cached) parsed = JSON.parse(cached);
-  } catch (error) {
-    parsed = null;
-  }
-  if (!parsed?.result?.shopNotifications?.length || (parsed.expiresAt && parsed.expiresAt <= Date.now())) {
-    ui.alert("確認", "再表示できる直近の承認文面がありません。（一時保存は最大6時間です）", ui.ButtonSet.OK);
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(5000)) {
+    ui.alert("確認", "承認文面を保存中です。少し待ってから再表示してください。", ui.ButtonSet.OK);
     return;
   }
-  parsed.result.reopenAvailable = true;
-  showApprovalResultDialog_(parsed.result, parsed.skippedMessage || "", false);
+  let record;
+  let readFailed = false;
+  try {
+    record = readLastApprovalResult_(PropertiesService.getUserProperties());
+  } catch (error) {
+    readFailed = true;
+    Logger.log("承認文面を読み込めませんでした。");
+  } finally {
+    lock.releaseLock();
+  }
+  if (readFailed) {
+    ui.alert("確認", "承認文面を読み込めませんでした。時間をおいて再表示してください。", ui.ButtonSet.OK);
+    return;
+  }
+  if (!record?.result?.shopNotifications?.length) {
+    ui.alert("確認", "再表示できる直近の承認文面がありません。", ui.ButtonSet.OK);
+    return;
+  }
+  record.result.reopenAvailable = true;
+  showApprovalResultDialog_(record.result, record.skippedMessage || "", false);
 }
 
-/** 同じ承認結果に属する文面のコピー状態だけを、再表示用キャッシュに保存する。 */
+/** 同じ承認結果に属する文面のコピー状態だけを、保存済みの結果に反映する。 */
 function markApprovalMessageCopied(resultId, messageIndex) {
   if (typeof resultId !== "string" || !Number.isInteger(messageIndex) || messageIndex < 0) return false;
   const lock = LockService.getUserLock();
   if (!lock.tryLock(5000)) return false;
   try {
-    const cache = CacheService.getUserCache();
-    const raw = cache?.get(LAST_APPROVAL_CACHE_KEY_);
-    if (!raw) return false;
-    const record = JSON.parse(raw);
-    if (record.result?.approvalResultId !== resultId || !record.result.shopNotifications?.[messageIndex]) return false;
-    const remainingSeconds = Math.ceil((record.expiresAt - Date.now()) / 1000);
-    if (!Number.isFinite(remainingSeconds) || remainingSeconds <= 0) return false;
-    record.result.shopNotifications[messageIndex].copied = true;
-    cache.put(LAST_APPROVAL_CACHE_KEY_, JSON.stringify(record), Math.min(remainingSeconds, LAST_APPROVAL_CACHE_SECONDS_));
+    const store = PropertiesService.getUserProperties();
+    const record = readLastApprovalResult_(store);
+    const item = record?.result?.shopNotifications?.[messageIndex];
+    if (record?.result?.approvalResultId !== resultId || !item) return false;
+    if (item.copied) return true;
+    item.copied = true;
+    writeLastApprovalResult_(store, record);
     return true;
   } catch (error) {
     return false;
@@ -2138,6 +2219,7 @@ function approvalResultStyles_() {
 function approvalResultPanel_() {
   return `<section id="approval-result" hidden>
     <h3 id="result-title"></h3>
+    <p id="approval-date" hidden></p>
     <div id="shop-messages"></div>
     <details id="approval-details"><summary>転記結果の詳細</summary><pre id="result-detail"></pre></details>
     <button type="button" onclick="google.script.host.close()">閉じる</button>
@@ -2149,6 +2231,9 @@ function approvalResultPanel_() {
 
       document.getElementById('approval-result').hidden = false;
       document.getElementById('result-title').textContent = result.success ? '承認処理が完了しました' : '処理結果をご確認ください';
+      const approvalDate = document.getElementById('approval-date');
+      approvalDate.textContent = result.approvedAt ? '承認日時：' + result.approvedAt : '';
+      approvalDate.hidden = !result.approvedAt;
       document.getElementById('result-detail').textContent = result.message + (skipped || '');
 
       const container = document.getElementById('shop-messages');
@@ -2158,7 +2243,7 @@ function approvalResultPanel_() {
         const label = document.createElement('p');
         label.textContent = '店舗ごとに内容を確認して「文面をコピー」を押し、LINEに貼り付けてください。' +
           (result.reopenAvailable
-            ? '（再表示は「発送システム ＞ 直近の承認文面を再表示」から、最大6時間利用できます）'
+            ? '（次の承認まで「発送システム ＞ 直近の承認文面を再表示」から再表示できます）'
             : '再表示用に保存できなかったため、この画面を閉じる前に必要な文面をコピーしてください。');
         container.append(label);
       }
