@@ -1059,6 +1059,26 @@ function writeAddressCells_(ss, sheet, rowNumber, fields) {
     update.updatedData?.values?.[0]?.[0] === fields[i][1]);
 }
 
+/** A列の既定プルダウン等が入った空行を飛ばし、実データ最終行の次の行番号を返す。 */
+function findNextAddressInsertRow_(values, cols) {
+  const dataCols = [
+    cols.idCol,
+    cols.nameCol,
+    cols.postalCol,
+    cols.addressCol,
+    cols.phoneCol,
+    cols.lineIdCol
+  ].filter(column => column >= 0);
+
+  for (let i = values.length - 1; i >= 1; i--) {
+    const row = values[i];
+    if (dataCols.some(column => String(row[column] || "").trim() !== "")) {
+      return i + 2;
+    }
+  }
+  return 2;
+}
+
 /** 確認済みのLINE IDに紐づく住所を登録・更新する。 */
 function syncCreatorAddressSheet_(ss, data) {
   if (!data.addressConfirmed && !data.address) {
@@ -1102,7 +1122,7 @@ function syncCreatorAddressSheet_(ss, data) {
   }
 
   // LINE IDが未登録・異なる既存行は保持し、確認済みのIDで新たに登録する。
-  const targetRow = matches[0] || Math.max(2, sheet.getLastRow() + 1);
+  const targetRow = matches[0] || findNextAddressInsertRow_(values, cols);
   const fields = [
     [cols.idCol, data.creatorId],
     [cols.nameCol, data.realName],
