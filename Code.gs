@@ -1004,6 +1004,22 @@ function findLinkedAddressRows_(values, cols, creatorId, userId) {
   return matches;
 }
 
+/** 既存台帳の住所を参照するときは、クリエイターIDと氏名の両方が一致する行に限る。 */
+function findExistingAddressRows_(values, cols, creatorId, realName) {
+  const targetId = normalizeCreatorIdKey_(creatorId);
+  const targetName = normalizeCreatorNameKey_(realName);
+  if (cols.idCol < 0 || cols.nameCol < 0 || !targetId || !targetName) return [];
+
+  const matches = [];
+  for (let i = 1; i < values.length; i++) {
+    if (normalizeCreatorIdKey_(values[i][cols.idCol]) === targetId &&
+        normalizeCreatorNameKey_(values[i][cols.nameCol]) === targetName) {
+      matches.push(i + 1);
+    }
+  }
+  return matches;
+}
+
 /** 必要なセルをまとめて保存し、APIの応答から保存結果を確認する。 */
 function writeAddressCells_(ss, sheet, rowNumber, fields) {
   if (rowNumber > sheet.getMaxRows()) {
@@ -1050,17 +1066,22 @@ function syncCreatorAddressSheet_(ss, data) {
   const existingRow = matches.length ? values[matches[0] - 1] : null;
 
   if (data.addressConfirmed) {
-    const hasAddress = existingRow && [cols.addressCol, cols.postalCol, cols.phoneCol].every(column =>
-      String(existingRow[column] || "").trim());
-    const nameMatches = existingRow && normalizeCreatorNameKey_(existingRow[cols.nameCol]) === normalizeCreatorNameKey_(data.realName);
-    if (!hasAddress || !nameMatches) {
-      return {
-        success: false,
-        code: "ADDRESS_REQUIRED",
-        message: "このLINEアカウントとクリエイターIDでお届け先を確認できませんでした。今回のお届け先を入力してください。"
-      };
+    if (existingRow && String(existingRow[cols.addressCol] || "").trim()) {
+      return { success: true, status: "変更なし（LINE確認済）" };
     }
-    return { success: true, status: "変更なし" };
+    if (!existingRow) {
+      // 新しいLINE IDに未紐付けの既存住所は、IDと氏名が一意に一致する場合だけ参照する。
+      // 住所変更やLINE IDの上書きは行わない。
+      const existingMatches = findExistingAddressRows_(values, cols, data.creatorId, data.realName);
+      if (existingMatches.length === 1 && String(values[existingMatches[0] - 1][cols.addressCol] || "").trim()) {
+        return { success: true, status: "変更なし（既存住所）" };
+      }
+    }
+    return {
+      success: false,
+      code: "ADDRESS_REQUIRED",
+      message: "登録済みのお届け先を一意に確認できませんでした。今回のお届け先を入力してください。"
+    };
   }
 
   // LINE IDが未登録・異なる既存行は保持し、確認済みのIDで新たに登録する。
@@ -1090,7 +1111,7 @@ function syncCreatorAddressSheet_(ss, data) {
  * 住所シートから一致する住所を「全件」収集して返す
  * @returns {{isFound: boolean, address?: string, postalCode?: string, phone?: string, multiple?: boolean, candidates?: Object[]}}
  */
-function lookupAddress(ss, creatorId, realName, addressConfirmed, userId) {
+function lookupAddress(ss, creatorId, realName, addressConfirmed, userId, allowExistingAddress = false) {
   if (!addressConfirmed) {
     return { isFound: false, address: "住所変更の申し出あり（個別チャット対応）" };
   }
@@ -1106,8 +1127,14 @@ function lookupAddress(ss, creatorId, realName, addressConfirmed, userId) {
     return { isFound: false, address: "住所シートの1行目に「住所」「ID」「LINEID」の見出しが必要です。" };
   }
 
+  let matches = findLinkedAddressRows_(values, cols, creatorId, userId);
+  if (!matches.length && allowExistingAddress && /^U[0-9a-f]{32}$/i.test(String(userId || "").trim())) {
+    const existingMatches = findExistingAddressRows_(values, cols, creatorId, realName);
+    if (existingMatches.length === 1) matches = existingMatches;
+  }
+
   const candidates = [];
-  for (const rowNumber of findLinkedAddressRows_(values, cols, creatorId, userId)) {
+  for (const rowNumber of matches) {
     const row = values[rowNumber - 1];
     const address = String(row[cols.addressCol] || "").trim();
     if (!address) continue;
@@ -1121,7 +1148,7 @@ function lookupAddress(ss, creatorId, realName, addressConfirmed, userId) {
   }
 
   if (candidates.length === 0) {
-    return { isFound: false, address: "LINE IDとクリエイターIDに一致する住所が未登録です。申請者に住所入力を依頼してください。" };
+    return { isFound: false, address: "申請内容に一致する住所を確認できません。申請者に住所入力を依頼してください。" };
   }
   if (candidates.length === 1) {
     return { isFound: true, ...candidates[0] };
@@ -1796,10 +1823,11 @@ function approvePendingRows_(checkedOnly) {
     const userId = String(row[columns.userId - 1] || "").trim();
     const addrCheckText = String(row[columns.addrCheck - 1] || "");
     const addressConfirmed = addrCheckText.includes("変更なし") || addrCheckText.includes("登録済");
-    const destinationKey = JSON.stringify([requestId, creatorId, realName, addressConfirmed, userId]);
+    const allowExistingAddress = addrCheckText === "変更なし" || addrCheckText.includes("変更なし（既存住所）");
+    const destinationKey = JSON.stringify([requestId, creatorId, realName, addressConfirmed, userId, allowExistingAddress]);
     let request = requests.get(destinationKey);
     if (!request) {
-      request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed, userId) };
+      request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed, userId, allowExistingAddress) };
       requests.set(destinationKey, request);
     }
     request.rows.push({ rowIndex, key: approvalRowKey_(row, columns), requiresCheck: checkedOnly });
