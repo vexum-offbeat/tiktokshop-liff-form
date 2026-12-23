@@ -199,7 +199,7 @@ function verifyLineUserId_(idToken) {
   const invalidMessage = "LINEのログイン情報を確認できませんでした。フォームを開き直して再度お試しください。";
   if (typeof idToken !== "string" || !idToken.trim()) {
     Logger.log("verifyLineUserId_: missing idToken");
-    throw new Error(invalidMessage);
+    throw new Error(invalidMessage + " [missing_id_token]");
   }
 
   const channelId = getConfig().LINE_LOGIN_CHANNEL_ID;
@@ -228,8 +228,9 @@ function verifyLineUserId_(idToken) {
     } catch (e) {
       reason = "non_json_error";
     }
-    Logger.log("verifyLineUserId_: verify failed status=" + status + " channelId=" + channelId + (reason ? " reason=" + reason : ""));
-    throw new Error(invalidMessage);
+    const detail = "status=" + status + " ch=" + channelId + (reason ? " " + reason : "");
+    Logger.log("verifyLineUserId_: verify failed " + detail);
+    throw new Error(invalidMessage + " [" + detail + "]");
   }
 
   let identity;
@@ -237,7 +238,7 @@ function verifyLineUserId_(idToken) {
     identity = JSON.parse(response.getContentText());
   } catch (error) {
     Logger.log("verifyLineUserId_: invalid JSON response status=" + status);
-    throw new Error(invalidMessage);
+    throw new Error(invalidMessage + " [invalid_json status=" + status + "]");
   }
   const claimErrors = [];
   if (identity?.iss !== "https://access.line.me") claimErrors.push("iss");
@@ -245,8 +246,9 @@ function verifyLineUserId_(idToken) {
   if (!Number.isFinite(identity?.exp) || identity.exp * 1000 <= Date.now()) claimErrors.push("exp");
   if (typeof identity?.sub !== "string" || !/^U[0-9a-f]{32}$/i.test(identity.sub)) claimErrors.push("sub_format");
   if (claimErrors.length > 0) {
-    Logger.log("verifyLineUserId_: claim check failed: " + claimErrors.join(", "));
-    throw new Error(invalidMessage);
+    const detail = claimErrors.join(", ");
+    Logger.log("verifyLineUserId_: claim check failed: " + detail);
+    throw new Error(invalidMessage + " [" + detail + "]");
   }
   return identity.sub;
 }

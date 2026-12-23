@@ -313,6 +313,25 @@
           return;
         }
 
+        if (!liff.isInClient()) {
+          const decodedToken = typeof liff.getDecodedIDToken === "function" ? liff.getDecodedIDToken() : null;
+          const idTokenExpired = !liff.getIDToken() ||
+            (decodedToken && Number.isFinite(decodedToken.exp) && decodedToken.exp * 1000 <= Date.now() + 60000);
+          const retryKey = "liff_idtoken_retried";
+          if (idTokenExpired) {
+            let retried = false;
+            try { retried = Boolean(sessionStorage.getItem(retryKey)); } catch (_) {}
+            if (!retried) {
+              try { sessionStorage.setItem(retryKey, "1"); } catch (_) {}
+              liff.logout();
+              liff.login();
+              return;
+            }
+          } else {
+            try { sessionStorage.removeItem(retryKey); } catch (_) {}
+          }
+        }
+
         const profile = await liff.getProfile();
         contextData.displayName = profile.displayName;
         contextData.pictureUrl = profile.pictureUrl || "https://via.placeholder.com/48";
