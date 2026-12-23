@@ -197,7 +197,10 @@ function doPost(e) {
 /** LINEが検証したユーザーIDだけを申請者のIDとして使用する。 */
 function verifyLineUserId_(idToken) {
   const invalidMessage = "LINEのログイン情報を確認できませんでした。フォームを開き直して再度お試しください。";
-  if (typeof idToken !== "string" || !idToken.trim()) throw new Error(invalidMessage);
+  if (typeof idToken !== "string" || !idToken.trim()) {
+    Logger.log("verifyLineUserId_: missing idToken");
+    throw new Error(invalidMessage);
+  }
 
   const channelId = getConfig().LINE_LOGIN_CHANNEL_ID;
   let response;
@@ -208,24 +211,41 @@ function verifyLineUserId_(idToken) {
       muteHttpExceptions: true
     });
   } catch (error) {
+    Logger.log("verifyLineUserId_: fetch error: " + (error && error.message ? error.message : error));
     throw new Error("LINEの本人確認に接続できませんでした。時間をおいて再度お試しください。");
   }
 
   const status = response.getResponseCode();
   if (status === 429 || status >= 500) {
+    Logger.log("verifyLineUserId_: LINE verify temporary error status=" + status);
     throw new Error("LINEの本人確認に接続できませんでした。時間をおいて再度お試しください。");
   }
-  if (status !== 200) throw new Error(invalidMessage);
+  if (status !== 200) {
+    let reason = "";
+    try {
+      const errBody = JSON.parse(response.getContentText() || "{}");
+      reason = [errBody.error, errBody.error_description].filter(Boolean).join(": ");
+    } catch (e) {
+      reason = "non_json_error";
+    }
+    Logger.log("verifyLineUserId_: verify failed status=" + status + " channelId=" + channelId + (reason ? " reason=" + reason : ""));
+    throw new Error(invalidMessage);
+  }
 
   let identity;
   try {
     identity = JSON.parse(response.getContentText());
   } catch (error) {
+    Logger.log("verifyLineUserId_: invalid JSON response status=" + status);
     throw new Error(invalidMessage);
   }
-  if (identity?.iss !== "https://access.line.me" || String(identity.aud) !== channelId ||
-      !Number.isFinite(identity.exp) || identity.exp * 1000 <= Date.now() ||
-      typeof identity.sub !== "string" || !/^U[0-9a-f]{32}$/i.test(identity.sub)) {
+  const claimErrors = [];
+  if (identity?.iss !== "https://access.line.me") claimErrors.push("iss");
+  if (String(identity?.aud || "") !== channelId) claimErrors.push("aud=" + String(identity?.aud || "") + " expected=" + channelId);
+  if (!Number.isFinite(identity?.exp) || identity.exp * 1000 <= Date.now()) claimErrors.push("exp");
+  if (typeof identity?.sub !== "string" || !/^U[0-9a-f]{32}$/i.test(identity.sub)) claimErrors.push("sub_format");
+  if (claimErrors.length > 0) {
+    Logger.log("verifyLineUserId_: claim check failed: " + claimErrors.join(", "));
     throw new Error(invalidMessage);
   }
   return identity.sub;
