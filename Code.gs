@@ -899,6 +899,11 @@ function checkAndSendReminders() {
     for (let index = 1; index < rows.length; index++) {
       const row = rows[index];
       const state = String(row[columns.remindSent - 1] || "");
+      // 旧表示の括弧内も前回送信日であることを明示する。
+      const oldScheduledState = /^次回送信予定 \((\d{2}\/\d{2})\)$/.exec(state);
+      if (oldScheduledState) {
+        sheet.getRange(index + 1, columns.remindSent).setValue("次回送信予定（前回送信：" + oldScheduledState[1] + "）");
+      }
       const status = row[columns.status - 1];
       const due = row[columns.remindDate - 1];
       const userId = String(row[columns.userId - 1] || "").trim();
@@ -947,13 +952,17 @@ function checkAndSendReminders() {
       const sentCount = count + 1;
       const nextDate = new Date(now.getTime() + cfg.AFFILIATE_REMINDER_INTERVAL_DAYS * 86400000);
       const nextDue = sentCount < maxSends ? Utilities.formatDate(nextDate, "Asia/Tokyo", "yyyy/MM/dd") : "";
-      const sentState = (nextDue ? "次回送信予定" : "送信済") + " (" +
-        Utilities.formatDate(now, "Asia/Tokyo", "MM/dd") + ")";
+      const sentDate = Utilities.formatDate(now, "Asia/Tokyo", "MM/dd");
+      const sentState = nextDue ? "次回送信予定（前回送信：" + sentDate + "）" : "送信済 (" + sentDate + ")";
       sheet.getRange(rowIndex, columns.remindDate, 1, 5).setValues([[nextDue, sentState, affiliateUrl, sentCount, ""]]);
       SpreadsheetApp.flush();
     }
   } finally {
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 
