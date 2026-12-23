@@ -2057,7 +2057,7 @@ function approvalResultPanel_() {
         tab.textContent = item.sheetTitle || '';
         const textarea = document.createElement('textarea');
         textarea.readOnly = true;
-        textarea.rows = Math.min(Math.max(item.message.split('\n').length + 1, 5), 14);
+        textarea.rows = Math.min(Math.max(item.message.split(String.fromCharCode(10)).length + 1, 5), 14);
         textarea.value = item.message;
         textarea.setAttribute('aria-label', item.shopName + 'への送信用文面');
         const button = document.createElement('button');
