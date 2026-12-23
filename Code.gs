@@ -541,7 +541,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
       if (!url) {
         missingBrands.push({ rowIndex: r.rowIndex, brandName: brandName || "（未入力）", issue: shopInfo.issue });
       }
-      return { row: r, brandName: brandName, shopInfo: shopInfo, shopSheetUrl: url };
+      return { row: r, brandName: brandName, shopSheetUrl: url };
     });
 
     if (missingBrands.length > 0) {
@@ -571,16 +571,15 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
 
     const resultsSummary = [];
     const failedMessages = [];
+    const shopNotifications = [];
 
     Object.keys(groupsMap).forEach(shopSheetUrl => {
       const groupItems = groupsMap[shopSheetUrl];
       const firstRow   = groupItems[0].row.rowData;
-      const firstInfo  = groupItems[0].shopInfo;
 
       const shopName  = manufacturerText_([...new Set(groupItems.map(it => it.brandName).filter(Boolean))].join(" / "));
       const creatorId = manufacturerText_(firstRow[columns.creatorId - 1]);
       const realName  = manufacturerText_(firstRow[columns.realName - 1]);
-      const groupId   = (firstInfo && firstInfo.notifyGroupId) || String(firstRow[columns.groupId - 1] || "");
 
       const products = groupItems.map(it => ({
         name:      manufacturerText_(it.row.rowData[columns.prodName - 1]),
@@ -623,8 +622,13 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
       });
       SpreadsheetApp.flush();
 
-      // 転記結果を保存した後に店舗LINEグループへ通知する。
-      notifyShopGroup(groupId, shopWriteRes.rowText);
+      // 転記が完了した行だけ、店舗への手動送信用文面の対象にする。
+      shopNotifications.push({
+        shopName,
+        shopSheetUrl,
+        sheetTitle: shopWriteRes.sheetTitle,
+        rowText: shopWriteRes.rowText
+      });
 
       const writtenProducts = products.map((product, index) =>
         (shopWriteRes.startRow + index) + "行目　" + (product.name || "商品名未入力")
@@ -642,6 +646,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
     if (failedMessages.length > 0) {
       return {
         success: false,
+        shopNotifications,
         message: "発送シートに書き込めなかった商品があります。\n\n" +
                  failedMessages.join("\n\n") +
                  (resultsSummary.length > 0 ? "\n\n転記できた内容\n" + resultsSummary.join("\n\n") : "") + skippedMessage
@@ -650,6 +655,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
 
     return {
       success: true,
+      shopNotifications,
       message: "発送シートへの転記が完了しました。\n\n" + resultsSummary.join("\n\n") +
                "\n\nお届け先　" + formatDeliveryAddress_(destination) + skippedMessage
     };
@@ -1610,15 +1616,32 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
 }
 
 // =============================================
-// \u5e97\u8217LINE\u30b0\u30eb\u30fc\u30d7\u3078\u767a\u9001\u4f9d\u983c\u901a\u77e5
+// 店舗への発送依頼文面
 // =============================================
 
-function notifyShopGroup(groupId, shopRowText) {
-  if (!groupId) { Logger.log("No group ID, skip"); return; }
-
-  const message = "発送依頼シートの【" + shopRowText + "】に記入しました。\n" +
-    "ご確認の上、発送手配をお願いいたします。";
-  pushLineMessage(groupId, message);
+/** 同じ店舗・タブへの転記結果をまとめて、手動送信用の文章を作る。 */
+function buildShopNotifications_(results) {
+  const shops = new Map();
+  for (const result of results) {
+    for (const item of result.shopNotifications || []) {
+      const key = JSON.stringify([item.shopName, item.shopSheetUrl, item.sheetTitle]);
+      if (!shops.has(key)) {
+        shops.set(key, { shopName: item.shopName, sheetTitle: item.sheetTitle, rows: new Set() });
+      }
+      shops.get(key).rows.add(item.rowText);
+    }
+  }
+  return [...shops.values()].map(shop => {
+    const sheetLabel = shop.sheetTitle && shop.sheetTitle !== "発送依頼シート"
+      ? "発送依頼シート（" + shop.sheetTitle + "）"
+      : "発送依頼シート";
+    return {
+      shopName: shop.shopName,
+      sheetTitle: shop.sheetTitle,
+      message: "お世話になっております。\n" + sheetLabel + "の【" + [...shop.rows].join("、") + "】に記入しました。\n" +
+        "ご確認の上、発送手配をお願いいたします。"
+    };
+  });
 }
 
 // =============================================
@@ -1809,7 +1832,7 @@ function approvePendingRows_(checkedOnly) {
   if (answer !== ui.Button.YES) return;
   const jobs = ready.map(({ requestId, rows, candidates }) => ({ requestId, rows, destination: candidates[0] }));
   const result = executeSelectedApprovals_(ss, sheet, jobs);
-  ui.alert(result.success ? "✅ 完了" : "❌ 要確認", result.message + skippedMessage, ui.ButtonSet.OK);
+  showApprovalResultDialog_(result, skippedMessage);
 }
 
 function approvalRowKey_(row, columns) {
@@ -1830,7 +1853,11 @@ function executeSelectedApprovals_(ss, sheet, jobs) {
       return { success: false, message: rows + "行目の承認処理が中断されました。転記先とステータスを確認してください。" };
     }
   });
-  return { success: results.every(result => result.success), message: results.map(result => result.message).join("\n\n") };
+  return {
+    success: results.every(result => result.success),
+    message: results.map(result => result.message).join("\n\n"),
+    shopNotifications: buildShopNotifications_(results)
+  };
 }
 
 function doSelectedApprovals(jobs) {
@@ -1851,6 +1878,99 @@ function htmlEscape(str) {
     .replace(/"/g, "&quot;");
 }
 
+function approvalResultStyles_() {
+  return 'body{font:14px sans-serif;padding:12px;color:#1e293b}' +
+    '.shop-message{border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:12px 0}' +
+    '.shop-message h4{margin:0 0 4px;font-size:15px}.shop-message .tab{margin:0 0 8px;color:#475569}' +
+    '.shop-message textarea{display:block;width:100%;box-sizing:border-box;min-height:92px;resize:vertical;' +
+    'padding:8px;font:14px/1.5 sans-serif;border:1px solid #94a3b8;border-radius:4px;margin:6px 0 10px}' +
+    'button{margin:4px 8px 4px 0;padding:6px 12px;cursor:pointer}.copy-button{background:#1d4ed8;color:white;border:0;border-radius:4px}' +
+    '.copy-status{font-size:12px;color:#334155}details{margin:16px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 sans-serif}';
+}
+
+/** 承認結果を表示し、店舗ごとに送信用文面をコピーできる共通画面。 */
+function approvalResultPanel_() {
+  return `<section id="approval-result" hidden>
+    <h3 id="result-title"></h3>
+    <div id="shop-messages"></div>
+    <details id="approval-details"><summary>転記結果の詳細</summary><pre id="result-detail"></pre></details>
+    <button type="button" onclick="google.script.host.close()">閉じる</button>
+  </section>
+  <script>
+    function renderApprovalResult(result, skipped) {
+      const confirmation = document.getElementById('approval-confirmation');
+      if (confirmation) confirmation.hidden = true;
+
+      document.getElementById('approval-result').hidden = false;
+      document.getElementById('result-title').textContent = result.success ? '発送シートへの転記が完了しました' : '転記結果をご確認ください';
+      document.getElementById('result-detail').textContent = result.message + (skipped || '');
+
+      const container = document.getElementById('shop-messages');
+      container.replaceChildren();
+      const messages = result.shopNotifications || [];
+      if (messages.length) {
+        const label = document.createElement('p');
+        label.textContent = '店舗ごとに文面をコピーして、LINEに貼り付けてください。';
+        container.append(label);
+      }
+
+      for (const item of messages) {
+        const card = document.createElement('section');
+        card.className = 'shop-message';
+        const heading = document.createElement('h4');
+        heading.textContent = item.shopName;
+        const tab = document.createElement('p');
+        tab.className = 'tab';
+        tab.textContent = item.sheetTitle || '';
+        const textarea = document.createElement('textarea');
+        textarea.readOnly = true;
+        textarea.rows = 5;
+        textarea.value = item.message;
+        textarea.setAttribute('aria-label', item.shopName + 'への送信用文面');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'copy-button';
+        button.textContent = '文面をコピー';
+        const status = document.createElement('span');
+        status.className = 'copy-status';
+        status.setAttribute('role', 'status');
+
+        button.addEventListener('click', async () => {
+          textarea.focus();
+          textarea.select();
+          let copied = false;
+          try {
+            // Apps Scriptのダイアログ内でもユーザー操作からコピーを試す。
+            copied = document.execCommand('copy');
+          } catch (error) {}
+          if (!copied && navigator.clipboard) {
+            try {
+              await navigator.clipboard.writeText(textarea.value);
+              copied = true;
+            } catch (error) {}
+          }
+          status.textContent = copied ? 'コピーしました' : '文面を選択しました。Ctrl+C（Macは⌘C）でコピーしてください。';
+        });
+
+        card.append(heading, tab, textarea, button, status);
+        container.append(card);
+      }
+      document.getElementById('approval-details').open = !result.success || !messages.length;
+    }
+  </script>`;
+}
+
+function showApprovalResultDialog_(result, skippedMessage) {
+  const resultJson = JSON.stringify(result).replace(/</g, "\\u003c");
+  const skippedJson = JSON.stringify(skippedMessage).replace(/</g, "\\u003c");
+  const html = HtmlService.createHtmlOutput(
+    '<!DOCTYPE html><html><head><meta charset="UTF-8"><style>' + approvalResultStyles_() +
+    '</style></head><body>' + approvalResultPanel_() +
+    '<script>renderApprovalResult(' + resultJson + ',' + skippedJson + ');</script></body></html>'
+  ).setWidth(690).setHeight(520);
+  SpreadsheetApp.getUi().showModalDialog(html, result.success ? "転記完了" : "転記結果の確認");
+}
+
 function showBatchAddressDialog_(requests, skippedMessage, title) {
   const requestsJson = JSON.stringify(requests).replace(/</g, "\\u003c");
   const sections = requests.map((request, index) => {
@@ -1867,13 +1987,13 @@ function showBatchAddressDialog_(requests, skippedMessage, title) {
 
   const html = HtmlService.createHtmlOutput(
     '<!DOCTYPE html><html><head><meta charset="UTF-8"><style>' +
-    'body{font:14px sans-serif;padding:12px;color:#1e293b}fieldset{margin:0 0 12px;border:1px solid #cbd5e1}' +
-    'select{max-width:100%;padding:4px}button{margin-right:8px;padding:6px 10px}p{white-space:pre-wrap}' +
-    '</style></head><body><h3>お届け先を確認して承認</h3>' +
+    approvalResultStyles_() + 'fieldset{margin:0 0 12px;border:1px solid #cbd5e1}' +
+    'select{max-width:100%;padding:4px}p{white-space:pre-wrap}' +
+    '</style></head><body><div id="approval-confirmation"><h3>お届け先を確認して承認</h3>' +
     '<form onsubmit="submitApproval(event)">' + sections + '<p>' + htmlEscape(skippedMessage.trim()) + '</p>' +
     '<button type="submit">表示した商品を承認する</button>' +
     '<button type="button" onclick="google.script.host.close()">キャンセル</button>' +
-    '<p id="message" role="status"></p></form><script>' +
+    '<p id="message" role="status"></p></form></div>' + approvalResultPanel_() + '<script>' +
     'const requests = ' + requestsJson + ';' +
     'const skipped = ' + JSON.stringify(skippedMessage).replace(/</g, "\\u003c") + ';' +
     'function submitApproval(event) {' +
@@ -1883,11 +2003,11 @@ function showBatchAddressDialog_(requests, skippedMessage, title) {
     '  document.getElementById("message").textContent = "処理中…";' +
     '  const jobs = requests.map((request,index) => ({requestId:request.requestId,rows:request.rows,' +
     '    destination:request.candidates[Number(document.getElementById("address-" + index)?.value ?? 0)]}));' +
-    '  google.script.run.withSuccessHandler(result => { alert(result.message + skipped); google.script.host.close(); })' +
+    '  google.script.run.withSuccessHandler(result => { renderApprovalResult(result, skipped); })' +
     '    .withFailureHandler(error => { document.getElementById("message").textContent=error.message;' +
     '      buttons.forEach(button => button.disabled=false); }).doSelectedApprovals(jobs);' +
     '}' + '</script></body></html>'
-  ).setWidth(670).setHeight(440);
+  ).setWidth(690).setHeight(520);
   SpreadsheetApp.getUi().showModalDialog(html, title);
 }
 
