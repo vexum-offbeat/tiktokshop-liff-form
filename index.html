@@ -254,6 +254,7 @@
     let BRAND_LIST = ["木村海産","一柳","アレグレット","welleg","慶洋エンジニア","ラディアンヌ","ちぬや","しおそう","帽子屋","vitaeflice"];
 
     let contextData = {
+      userId: "",
       displayName: "",
       pictureUrl: "",
       groupId: "",
@@ -313,26 +314,8 @@
           return;
         }
 
-        if (!liff.isInClient()) {
-          const decodedToken = typeof liff.getDecodedIDToken === "function" ? liff.getDecodedIDToken() : null;
-          const idTokenExpired = !liff.getIDToken() ||
-            (decodedToken && Number.isFinite(decodedToken.exp) && decodedToken.exp * 1000 <= Date.now() + 60000);
-          const retryKey = "liff_idtoken_retried";
-          if (idTokenExpired) {
-            let retried = false;
-            try { retried = Boolean(sessionStorage.getItem(retryKey)); } catch (_) {}
-            if (!retried) {
-              try { sessionStorage.setItem(retryKey, "1"); } catch (_) {}
-              liff.logout();
-              liff.login();
-              return;
-            }
-          } else {
-            try { sessionStorage.removeItem(retryKey); } catch (_) {}
-          }
-        }
-
         const profile = await liff.getProfile();
+        contextData.userId = profile.userId;
         contextData.displayName = profile.displayName;
         contextData.pictureUrl = profile.pictureUrl || "https://via.placeholder.com/48";
 
@@ -539,6 +522,8 @@
 
       const primaryProduct = products[0];
       const payload = {
+        userId:          contextData.userId,
+        lineDisplayName: contextData.displayName,
         groupId:         contextData.groupId,
         contextType:     contextData.type,
 
@@ -567,10 +552,8 @@
       };
 
       try {
-        // LINEが発行したIDトークンを送信し、GASで本人確認する。
-        payload.idToken = liff.getIDToken();
-        if (!payload.idToken) {
-          throw new Error("LINEのログイン情報を確認できません。フォームを開き直してください。");
+        if (!payload.userId) {
+          throw new Error("LINEのユーザー情報を取得できませんでした。フォームを開き直してください。");
         }
         let result;
         if (typeof google !== "undefined" && google.script && google.script.run) {

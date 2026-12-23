@@ -10,7 +10,6 @@
 // プロパティ名               説明                           デフォルト値
 // SPREADSHEET_ID          スプレッドシートのID             （必須）
 // LINE_CHANNEL_TOKEN      LINEチャネルアクセストークン      （必須）
-// LINE_LOGIN_CHANNEL_ID   LIFFのLINEログインチャネルID     2013216767
 // LIFF_ID                 LINE DevelopersのLIFF ID         （必須）
 // AFFILIATE_URL           アフィリエイトリンク              （任意）
 // SHEET_NAME_PENDING      承認待ちシートのタブ名            承認待ちシート
@@ -26,7 +25,6 @@ function getConfig() {
   return {
     SPREADSHEET_ID:            props.getProperty("SPREADSHEET_ID")         || "10v-c76tg20i5sSzIM6T7-QQ7kTNLPiNOZhvF0A8NDVg",
     LINE_CHANNEL_ACCESS_TOKEN: props.getProperty("LINE_CHANNEL_TOKEN")     || "",
-    LINE_LOGIN_CHANNEL_ID:     props.getProperty("LINE_LOGIN_CHANNEL_ID")  || "2013216767",
     SHEET_NAME_PENDING:        props.getProperty("SHEET_NAME_PENDING")     || "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
     SHEET_NAME_ADDRESS:        props.getProperty("SHEET_NAME_ADDRESS")     || "\u30af\u30ea\u30a8\u30a4\u30bf\u30fc\u30fb\u4ee3\u7406\u5e97\u30b5\u30f3\u30d7\u30eb\u30ea\u30b9\u30c8",
     SHEET_NAME_SHOP_MASTER:    props.getProperty("SHEET_NAME_SHOP_MASTER") || "\u5e97\u8217\u767a\u9001\u4f9d\u983c\u5148\u60c5\u5831",
@@ -49,7 +47,6 @@ function initializeScriptProperties() {
   const defaults = {
     "SPREADSHEET_ID":        "10v-c76tg20i5sSzIM6T7-QQ7kTNLPiNOZhvF0A8NDVg",
     "LINE_CHANNEL_TOKEN":    "",
-    "LINE_LOGIN_CHANNEL_ID": "2013216767",
     "LIFF_ID":               "",
     "AFFILIATE_URL":         "",
     "SHEET_NAME_PENDING":    "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
@@ -194,65 +191,6 @@ function doPost(e) {
   }
 }
 
-/** LINEが検証したユーザーIDだけを申請者のIDとして使用する。 */
-function verifyLineUserId_(idToken) {
-  const invalidMessage = "LINEのログイン情報を確認できませんでした。フォームを開き直して再度お試しください。";
-  if (typeof idToken !== "string" || !idToken.trim()) {
-    Logger.log("verifyLineUserId_: missing idToken");
-    throw new Error(invalidMessage + " [missing_id_token]");
-  }
-
-  const channelId = getConfig().LINE_LOGIN_CHANNEL_ID;
-  let response;
-  try {
-    response = UrlFetchApp.fetch("https://api.line.me/oauth2/v2.1/verify", {
-      method: "post",
-      payload: { id_token: idToken, client_id: channelId },
-      muteHttpExceptions: true
-    });
-  } catch (error) {
-    Logger.log("verifyLineUserId_: fetch error: " + (error && error.message ? error.message : error));
-    throw new Error("LINEの本人確認に接続できませんでした。時間をおいて再度お試しください。");
-  }
-
-  const status = response.getResponseCode();
-  if (status === 429 || status >= 500) {
-    Logger.log("verifyLineUserId_: LINE verify temporary error status=" + status);
-    throw new Error("LINEの本人確認に接続できませんでした。時間をおいて再度お試しください。");
-  }
-  if (status !== 200) {
-    let reason = "";
-    try {
-      const errBody = JSON.parse(response.getContentText() || "{}");
-      reason = [errBody.error, errBody.error_description].filter(Boolean).join(": ");
-    } catch (e) {
-      reason = "non_json_error";
-    }
-    const detail = "status=" + status + " ch=" + channelId + (reason ? " " + reason : "");
-    Logger.log("verifyLineUserId_: verify failed " + detail);
-    throw new Error(invalidMessage + " [" + detail + "]");
-  }
-
-  let identity;
-  try {
-    identity = JSON.parse(response.getContentText());
-  } catch (error) {
-    Logger.log("verifyLineUserId_: invalid JSON response status=" + status);
-    throw new Error(invalidMessage + " [invalid_json status=" + status + "]");
-  }
-  const claimErrors = [];
-  if (identity?.iss !== "https://access.line.me") claimErrors.push("iss");
-  if (String(identity?.aud || "") !== channelId) claimErrors.push("aud=" + String(identity?.aud || "") + " expected=" + channelId);
-  if (!Number.isFinite(identity?.exp) || identity.exp * 1000 <= Date.now()) claimErrors.push("exp");
-  if (typeof identity?.sub !== "string" || !/^U[0-9a-f]{32}$/i.test(identity.sub)) claimErrors.push("sub_format");
-  if (claimErrors.length > 0) {
-    const detail = claimErrors.join(", ");
-    Logger.log("verifyLineUserId_: claim check failed: " + detail);
-    throw new Error(invalidMessage + " [" + detail + "]");
-  }
-  return identity.sub;
-}
-
 // =============================================
 // \u30d5\u30a9\u30fc\u30e0\u9001\u4fe1\u51e6\u7406\uff08\u30af\u30ea\u30a8\u30a4\u30bf\u30fcDB + \u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8\u306b\u66f8\u304f\u3060\u3051\uff09
 // =============================================
@@ -262,8 +200,10 @@ function processRequestData(data) {
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new Error("申請データの形式が正しくありません。");
     }
-    data.userId = verifyLineUserId_(data.idToken);
-    delete data.idToken;
+    data.userId = typeof data.userId === "string" ? data.userId.trim() : "";
+    if (!/^U[0-9a-f]{32}$/i.test(data.userId)) {
+      throw new Error("LINEのユーザー情報を確認できませんでした。フォームを開き直して再度お試しください。");
+    }
 
     data.creatorId = typeof data.creatorId === "string" ? data.creatorId.trim() : "";
     data.realName = typeof data.realName === "string" ? data.realName.trim() : "";
