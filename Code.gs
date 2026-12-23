@@ -1171,12 +1171,14 @@ function readShopMasterColumns_(headerRow) {
   const insertedUrlColumn = headers[6] !== "備考" && headers[7] === "備考";
   const shipping = headers.indexOf("発送シート");
   const similarShipping = headers.findIndex(header => header.includes("発送シート"));
+  const dropdown = headers.findIndex(header => ["プルダウン表示", "フォーム表示"].includes(header));
   return {
     shop: shop >= 0 ? shop : 0,
     alias: alias >= 0 ? alias : insertedUrlColumn ? 10 : 9,
     shipping: shipping >= 0 ? shipping : similarShipping >= 0 ? similarShipping : 5,
     directUrl: headers[6] === "備考" ? -1 : 6,
-    namedUrl: headers.indexOf("発送先url")
+    namedUrl: headers.indexOf("発送先url"),
+    dropdown
   };
 }
 
@@ -1234,6 +1236,12 @@ function resolveShopInfoByName(ss, brandName) {
   };
 }
 
+function isDropdownEnabled_(value) {
+  if (value === true) return true;
+  const normalized = String(value || "").normalize("NFKC").trim().toLowerCase();
+  return ["true", "1", "yes", "on", "ok", "表示", "有効", "〇", "○", "◯", "✔", "☑"].includes(normalized);
+}
+
 /**
  * 登録されているブランド（店舗名）一覧を取得
  */
@@ -1253,14 +1261,23 @@ function getBrandList() {
     const lastRow = masterSheet.getLastRow();
     if (lastRow <= 1) return cleanFallback;
 
-    const values = masterSheet.getRange(2, 1, lastRow - 1, 1).getValues();
-    const list = [];
-    values.forEach(r => {
-      const name = String(r[0] || "").trim();
-      if (name && !list.includes(name)) list.push(name);
+    const lastCol = Math.max(masterSheet.getLastColumn(), 1);
+    const values = masterSheet.getRange(1, 1, lastRow, lastCol).getValues();
+    const columns = readShopMasterColumns_(values[0]);
+    const allList = [];
+    const checkedList = [];
+
+    values.slice(1).forEach(r => {
+      const name = String(r[columns.shop] || "").trim();
+      if (!name) return;
+      if (!allList.includes(name)) allList.push(name);
+      if (columns.dropdown >= 0 && isDropdownEnabled_(r[columns.dropdown]) && !checkedList.includes(name)) {
+        checkedList.push(name);
+      }
     });
 
-    return list.length > 0 ? list : cleanFallback;
+    if (columns.dropdown >= 0 && checkedList.length > 0) return checkedList;
+    return allList.length > 0 ? allList : cleanFallback;
   } catch (e) {
     Logger.log("getBrandList error: " + e.toString());
     return cleanFallback;
