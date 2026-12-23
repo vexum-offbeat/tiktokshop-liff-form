@@ -1109,8 +1109,15 @@ function syncCreatorAddressSheet_(ss, data) {
     [cols.phoneCol, data.phone],
     [cols.lineIdCol, data.userId]
   ];
-  if (cols.groupNameCol >= 0 && data.groupName && !String(existingRow?.[cols.groupNameCol] || "").trim()) {
-    fields.push([cols.groupNameCol, String(data.groupName).trim()]);
+  if (!existingRow) {
+    const groupName = String(data.groupName || "").trim();
+    if (cols.groupNameCol >= 0 && groupName) {
+      fields.push([cols.groupNameCol, groupName]);
+    }
+    const mediumHeader = normalizeShippingHeader_(values[0]?.[0]);
+    if (!fields.some(([column]) => column === 0) && (!mediumHeader || /^媒体(?:名)?$/.test(mediumHeader))) {
+      fields.push([0, "LINE"]);
+    }
   }
 
   try {
