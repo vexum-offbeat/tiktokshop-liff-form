@@ -620,21 +620,12 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
       SpreadsheetApp.flush();
 
       // 転記が完了した行だけ、店舗への手動送信用文面の対象にする。
-      const deliverySummary = [
-        formatDeliveryAddress_({ postalCode: data.postalCode, address: data.address }),
-        data.phone || ""
-      ].filter(Boolean).join(" / ");
-      const productSummary = products.map(product =>
-        (product.name || "商品名未入力") +
-        (product.variation && product.variation !== "-" ? "（" + product.variation + "）" : "")
-      ).join("、");
       shopNotifications.push({
         shopName,
         shopSheetUrl: shopWriteRes.targetSheetUrl || shopSheetUrl,
         sheetTitle: shopWriteRes.sheetTitle,
         rowText: shopWriteRes.rowText,
-        summaryLine: shopWriteRes.rowText + "：" + [creatorId, realName].filter(Boolean).join("（") +
-          (creatorId && realName ? "）" : "") + "｜" + productSummary + "｜" + deliverySummary
+        summaries: shopWriteRes.summaries
       });
 
       const writtenProducts = products.map((product, index) =>
@@ -1687,6 +1678,25 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       };
     }
     const outputEnd = startRow + outputRows.length - 1;
+    // 開いたファイルと実際の転記先タブからURLを組み立て、元のリンクのgidを引き継がない。
+    const targetSheetUrl = "https://docs.google.com/spreadsheets/d/" + shopSS.getId() + "/edit#gid=" + targetSheet.getSheetId();
+    // 実際に存在する転記先の列だけから確認用の文面を作る。
+    const summaries = products.map((product, index) => {
+      const account = cols.creatorCol !== -1 ? data.creatorId || "" : "";
+      const name = cols.nameCol !== -1 ? data.realName || "" : "";
+      const accountSummary = account && name ? account + "（" + name + "）" : account || name;
+      const productName = cols.prodCol !== -1 ? product.name || "" : "";
+      const variation = cols.varCol !== -1 && product.variation !== "-" ? product.variation || "" : "";
+      const productSummary = productName && variation ? productName + "（" + variation + "）" : productName || variation;
+      const delivery = [
+        formatDeliveryAddress_({
+          postalCode: cols.postalCol !== -1 ? data.postalCode : "",
+          address: cols.addrCol !== -1 ? data.address : ""
+        }).trim(),
+        cols.phoneCol !== -1 ? data.phone || "" : ""
+      ].filter(Boolean).join(" / ");
+      return (startRow + index) + "行目：" + [accountSummary, productSummary, delivery].filter(Boolean).join("｜");
+    });
     if (outputEnd > targetSheet.getMaxRows()) {
       targetSheet.insertRowsAfter(targetSheet.getMaxRows(), outputEnd - targetSheet.getMaxRows());
     }
@@ -1705,13 +1715,8 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       }
     }
 
-    const baseSheetUrl = String(shopSheetUrl).split("#")[0];
-    const targetSheetId = typeof targetSheet.getSheetId === "function" ? targetSheet.getSheetId() : null;
-    const targetSheetUrl = targetSheetId !== null && targetSheetId !== undefined
-      ? baseSheetUrl + "#gid=" + targetSheetId
-      : shopSheetUrl;
     const rowText = startRow === outputEnd ? startRow + "行目" : startRow + "〜" + outputEnd + "行目";
-    return { success: true, rowText, spreadsheetTitle, sheetTitle, startRow, writtenHeaders, targetSheetUrl };
+    return { success: true, rowText, spreadsheetTitle, sheetTitle, startRow, writtenHeaders, targetSheetUrl, summaries };
 
   } catch (err) {
     Logger.log("Shop sheet error: " + err.toString());
@@ -1784,7 +1789,7 @@ function buildShopNotifications_(results) {
       }
       const entry = shops.get(key);
       entry.rows.add(item.rowText);
-      if (item.summaryLine) entry.summaries.push(item.summaryLine);
+      if (Array.isArray(item.summaries)) entry.summaries.push(...item.summaries);
     }
   }
   return notifications.map(item => {
@@ -2022,32 +2027,74 @@ function executeSelectedApprovals_(ss, sheet, jobs) {
 }
 
 const LAST_APPROVAL_CACHE_KEY_ = "last_approval_result_v1";
+const LAST_APPROVAL_CACHE_SECONDS_ = 21600;
 
 function saveLastApprovalResult_(result, skippedMessage) {
+  // 転記やチャット用文面が1件も作れなかった承認では、前回の文面を保持する。
+  if (!result?.shopNotifications?.length) return false;
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(5000)) return false;
   try {
-    if (!result || typeof CacheService === "undefined") return;
     const cache = CacheService.getUserCache();
-    if (!cache) return;
-    cache.put(LAST_APPROVAL_CACHE_KEY_, JSON.stringify({ result, skippedMessage: skippedMessage || "" }), 21600);
+    if (!cache) return false;
+    result.approvalResultId = Utilities.getUuid();
+    result.reopenAvailable = true;
+    const record = {
+      result,
+      skippedMessage: skippedMessage || "",
+      expiresAt: Date.now() + LAST_APPROVAL_CACHE_SECONDS_ * 1000
+    };
+    cache.put(LAST_APPROVAL_CACHE_KEY_, JSON.stringify(record), LAST_APPROVAL_CACHE_SECONDS_);
+    const saved = JSON.parse(cache.get(LAST_APPROVAL_CACHE_KEY_) || "null");
+    if (saved?.result?.approvalResultId !== result.approvalResultId) throw new Error("再表示用キャッシュを確認できません");
+    return true;
   } catch (error) {
+    result.reopenAvailable = false;
     Logger.log("saveLastApprovalResult_ skip: " + error.message);
+    return false;
+  } finally {
+    lock.releaseLock();
   }
 }
 
 function reopenLastApprovalResult() {
   const ui = SpreadsheetApp.getUi();
-  let cached = "";
+  let parsed;
   try {
-    cached = CacheService.getUserCache()?.get(LAST_APPROVAL_CACHE_KEY_) || "";
+    const cached = CacheService.getUserCache()?.get(LAST_APPROVAL_CACHE_KEY_);
+    if (cached) parsed = JSON.parse(cached);
   } catch (error) {
-    cached = "";
+    parsed = null;
   }
-  if (!cached) {
-    ui.alert("確認", "再表示できる直近の承認結果がありません。（承認後6時間以内の履歴のみ保持されます）", ui.ButtonSet.OK);
+  if (!parsed?.result?.shopNotifications?.length || (parsed.expiresAt && parsed.expiresAt <= Date.now())) {
+    ui.alert("確認", "再表示できる直近の承認文面がありません。（一時保存は最大6時間です）", ui.ButtonSet.OK);
     return;
   }
-  const parsed = JSON.parse(cached);
+  parsed.result.reopenAvailable = true;
   showApprovalResultDialog_(parsed.result, parsed.skippedMessage || "", false);
+}
+
+/** 同じ承認結果に属する文面のコピー状態だけを、再表示用キャッシュに保存する。 */
+function markApprovalMessageCopied(resultId, messageIndex) {
+  if (typeof resultId !== "string" || !Number.isInteger(messageIndex) || messageIndex < 0) return false;
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(5000)) return false;
+  try {
+    const cache = CacheService.getUserCache();
+    const raw = cache?.get(LAST_APPROVAL_CACHE_KEY_);
+    if (!raw) return false;
+    const record = JSON.parse(raw);
+    if (record.result?.approvalResultId !== resultId || !record.result.shopNotifications?.[messageIndex]) return false;
+    const remainingSeconds = Math.ceil((record.expiresAt - Date.now()) / 1000);
+    if (!Number.isFinite(remainingSeconds) || remainingSeconds <= 0) return false;
+    record.result.shopNotifications[messageIndex].copied = true;
+    cache.put(LAST_APPROVAL_CACHE_KEY_, JSON.stringify(record), Math.min(remainingSeconds, LAST_APPROVAL_CACHE_SECONDS_));
+    return true;
+  } catch (error) {
+    return false;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function doSelectedApprovals(jobs, skippedMessage) {
@@ -2109,11 +2156,14 @@ function approvalResultPanel_() {
       const messages = result.shopNotifications || [];
       if (messages.length) {
         const label = document.createElement('p');
-        label.textContent = '店舗ごとに内容を確認して「文面をコピー」を押し、LINEに貼り付けてください。（閉じても「発送システム ＞ 直近の承認文面を再表示」から開き直せます）';
+        label.textContent = '店舗ごとに内容を確認して「文面をコピー」を押し、LINEに貼り付けてください。' +
+          (result.reopenAvailable
+            ? '（再表示は「発送システム ＞ 直近の承認文面を再表示」から、最大6時間利用できます）'
+            : '再表示用に保存できなかったため、この画面を閉じる前に必要な文面をコピーしてください。');
         container.append(label);
       }
 
-      for (const item of messages) {
+      for (const [messageIndex, item] of messages.entries()) {
         const card = document.createElement('section');
         card.className = 'shop-message';
         const header = document.createElement('div');
@@ -2159,6 +2209,12 @@ function approvalResultPanel_() {
         const status = document.createElement('span');
         status.className = 'copy-status';
         status.setAttribute('role', 'status');
+        function showCopied() {
+          card.classList.add('is-copied');
+          status.classList.add('is-copied');
+          status.textContent = '✓ コピー済み';
+        }
+        if (item.copied) showCopied();
 
         button.addEventListener('click', async () => {
           textarea.focus();
@@ -2175,9 +2231,12 @@ function approvalResultPanel_() {
             } catch (error) {}
           }
           if (copied) {
-            card.classList.add('is-copied');
-            status.classList.add('is-copied');
-            status.textContent = '✓ コピーしました';
+            showCopied();
+            if (result.reopenAvailable && result.approvalResultId) {
+              const showSaveFailure = () => { status.textContent = '✓ コピー済み（再表示への記録は保存できませんでした）'; };
+              google.script.run.withSuccessHandler(saved => { if (!saved) showSaveFailure(); })
+                .withFailureHandler(showSaveFailure).markApprovalMessageCopied(result.approvalResultId, messageIndex);
+            }
           } else {
             status.textContent = '文面を選択しました。Ctrl+C（Macは⌘C）でコピーしてください。';
           }
@@ -2230,7 +2289,7 @@ function showBatchAddressDialog_(requests, skippedMessage, title) {
     'const skipped = ' + JSON.stringify(skippedMessage).replace(/</g, "\\u003c") + ';' +
     'function submitApproval(event) {' +
     '  event.preventDefault();' +
-    '  const buttons = document.querySelectorAll("button");' +
+    '  const buttons = document.querySelectorAll("#approval-confirmation button");' +
     '  buttons.forEach(button => button.disabled = true);' +
     '  document.getElementById("message").textContent = "処理中…";' +
     '  const jobs = requests.map((request,index) => ({requestId:request.requestId,rows:request.rows,' +
