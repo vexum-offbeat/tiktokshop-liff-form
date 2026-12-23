@@ -1700,7 +1700,7 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
     if (outputEnd > targetSheet.getMaxRows()) {
       targetSheet.insertRowsAfter(targetSheet.getMaxRows(), outputEnd - targetSheet.getMaxRows());
     }
-    for (const column of [cols.postalCol, cols.phoneCol]) {
+    for (const column of [cols.addrCol, cols.postalCol, cols.phoneCol]) {
       if (column !== -1) targetSheet.getRange(startRow, column + 1, outputRows.length, 1).setNumberFormat("@");
     }
     targetSheet.getRange(startRow, 1, outputRows.length, outputRows[0].length).setValues(outputRows);
