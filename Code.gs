@@ -10,6 +10,7 @@
 // プロパティ名               説明                           デフォルト値
 // SPREADSHEET_ID          スプレッドシートのID             （必須）
 // LINE_CHANNEL_TOKEN      LINEチャネルアクセストークン      （必須）
+// LINE_LOGIN_CHANNEL_ID   LIFFのLINEログインチャネルID     2013216767
 // LIFF_ID                 LINE DevelopersのLIFF ID         （必須）
 // AFFILIATE_URL           アフィリエイトリンク              （任意）
 // SHEET_NAME_PENDING      承認待ちシートのタブ名            承認待ちシート
@@ -25,6 +26,7 @@ function getConfig() {
   return {
     SPREADSHEET_ID:            props.getProperty("SPREADSHEET_ID")         || "10v-c76tg20i5sSzIM6T7-QQ7kTNLPiNOZhvF0A8NDVg",
     LINE_CHANNEL_ACCESS_TOKEN: props.getProperty("LINE_CHANNEL_TOKEN")     || "",
+    LINE_LOGIN_CHANNEL_ID:     props.getProperty("LINE_LOGIN_CHANNEL_ID")  || "2013216767",
     SHEET_NAME_PENDING:        props.getProperty("SHEET_NAME_PENDING")     || "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
     SHEET_NAME_ADDRESS:        props.getProperty("SHEET_NAME_ADDRESS")     || "\u30af\u30ea\u30a8\u30a4\u30bf\u30fc\u30fb\u4ee3\u7406\u5e97\u30b5\u30f3\u30d7\u30eb\u30ea\u30b9\u30c8",
     SHEET_NAME_SHOP_MASTER:    props.getProperty("SHEET_NAME_SHOP_MASTER") || "\u5e97\u8217\u767a\u9001\u4f9d\u983c\u5148\u60c5\u5831",
@@ -47,6 +49,7 @@ function initializeScriptProperties() {
   const defaults = {
     "SPREADSHEET_ID":        "10v-c76tg20i5sSzIM6T7-QQ7kTNLPiNOZhvF0A8NDVg",
     "LINE_CHANNEL_TOKEN":    "",
+    "LINE_LOGIN_CHANNEL_ID": "2013216767",
     "LIFF_ID":               "",
     "AFFILIATE_URL":         "",
     "SHEET_NAME_PENDING":    "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
@@ -186,9 +189,46 @@ function doPost(e) {
     const data = JSON.parse(e.postData.contents);
     return createJsonResponse(processRequestData(data));
   } catch (err) {
-    Logger.log("doPost Error: " + err.toString());
-    return createJsonResponse({ success: false, message: err.toString() });
+    Logger.log("doPost: invalid request");
+    return createJsonResponse({ success: false, message: "申請データを読み取れませんでした。フォームを開き直してください。" });
   }
+}
+
+/** LINEが検証したユーザーIDだけを申請者のIDとして使用する。 */
+function verifyLineUserId_(idToken) {
+  const invalidMessage = "LINEのログイン情報を確認できませんでした。フォームを開き直して再度お試しください。";
+  if (typeof idToken !== "string" || !idToken.trim()) throw new Error(invalidMessage);
+
+  const channelId = getConfig().LINE_LOGIN_CHANNEL_ID;
+  let response;
+  try {
+    response = UrlFetchApp.fetch("https://api.line.me/oauth2/v2.1/verify", {
+      method: "post",
+      payload: { id_token: idToken, client_id: channelId },
+      muteHttpExceptions: true
+    });
+  } catch (error) {
+    throw new Error("LINEの本人確認に接続できませんでした。時間をおいて再度お試しください。");
+  }
+
+  const status = response.getResponseCode();
+  if (status === 429 || status >= 500) {
+    throw new Error("LINEの本人確認に接続できませんでした。時間をおいて再度お試しください。");
+  }
+  if (status !== 200) throw new Error(invalidMessage);
+
+  let identity;
+  try {
+    identity = JSON.parse(response.getContentText());
+  } catch (error) {
+    throw new Error(invalidMessage);
+  }
+  if (identity?.iss !== "https://access.line.me" || String(identity.aud) !== channelId ||
+      !Number.isFinite(identity.exp) || identity.exp * 1000 <= Date.now() ||
+      typeof identity.sub !== "string" || !/^U[0-9a-f]{32}$/i.test(identity.sub)) {
+    throw new Error(invalidMessage);
+  }
+  return identity.sub;
 }
 
 // =============================================
@@ -197,10 +237,34 @@ function doPost(e) {
 
 function processRequestData(data) {
   try {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("申請データの形式が正しくありません。");
+    }
+    data.userId = verifyLineUserId_(data.idToken);
+    delete data.idToken;
+
+    data.creatorId = typeof data.creatorId === "string" ? data.creatorId.trim() : "";
+    data.realName = typeof data.realName === "string" ? data.realName.trim() : "";
+    if (!normalizeCreatorIdKey_(data.creatorId) || !data.realName) {
+      throw new Error("クリエイターIDと氏名を入力してください。");
+    }
+    if (typeof data.addressConfirmed !== "boolean") {
+      throw new Error("お届け先を選んでください。");
+    }
+    const addressFields = ["postalCode", "address", "phone"];
+    for (const field of addressFields) {
+      data[field] = !data.addressConfirmed && typeof data[field] === "string" ? data[field].trim() : "";
+    }
+    const suppliedAddress = addressFields.filter(field => data[field]);
+    if (suppliedAddress.length > 0 && suppliedAddress.length !== addressFields.length) {
+      throw new Error("郵便番号・住所・電話番号をすべて入力してください。");
+    }
+
     const ss = getSpreadsheet();
 
     const shopInfo = resolveShopInfo(ss, data.groupId);
     data.shopName          = shopInfo.shopName;
+    data.groupName         = shopInfo.groupName || "";
     data.shopNotifyGroupId = shopInfo.notifyGroupId;
     data.shopSheetUrl      = shopInfo.shopSheetUrl;
 
@@ -225,14 +289,16 @@ function processRequestData(data) {
     const pendingLock = LockService.getScriptLock();
     pendingLock.waitLock(10000);
     try {
-      appendPendingRecords(ss, data);
+      const addressResult = syncCreatorAddressSheet_(ss, data);
+      if (!addressResult.success) return addressResult;
+      appendPendingRecords(ss, data, addressResult.status);
       SpreadsheetApp.flush();
     } finally {
       pendingLock.releaseLock();
     }
 
-    // 住所未確認の場合、フォーム送信直後にクリエイターへLINE自動送信
-    if (!data.addressConfirmed) {
+    // フォームに住所入力がない未確認案件のみ、フォーム送信直後にクリエイターへLINE自動送信
+    if (!data.addressConfirmed && !String(data.address || "").trim()) {
       const targetId = String(data.userId || "").trim();
       if (/^U[0-9a-f]{32}$/i.test(targetId)) {
         const addrRequestMsg =
@@ -606,7 +672,7 @@ function processApprovedRequest(ss, pendingSheet, requestId) {
 // 承認待ちシートに書き込み（1商品1行）
 // =============================================
 
-function appendPendingRecords(ss, data) {
+function appendPendingRecords(ss, data, addressStatus) {
   const cfg = getConfig();
   let sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   if (!sheet) {
@@ -615,8 +681,6 @@ function appendPendingRecords(ss, data) {
   }
 
   const now = new Date();
-  const checkText = data.addressConfirmed ? "\u5909\u66f4\u306a\u3057" : "\u5909\u66f4\u3042\u308a/\u521d\u56de";
-
   const layout = readPendingLayout_(sheet);
   ensurePendingHeaders_(sheet, layout.order, layout.headers);
   const columns = layout.columns;
@@ -639,7 +703,7 @@ function appendPendingRecords(ss, data) {
       shopName: rowShopName,
       creatorId: data.creatorId,
       realName: data.realName,
-      addrCheck: checkText,
+      addrCheck: addressStatus,
       prodName: p.name,
       prodUrl: p.url || "",
       prodVar: p.variation || "-",
@@ -885,63 +949,173 @@ function checkAndSendReminders() {
 // \u4f4f\u6240\u30b7\u30fc\u30c8\u3092\u691c\u7d22\uff08\u52d5\u7684\u30d8\u30c3\u30c0\u30fc\u691c\u7d22\uff09
 // =============================================
 
-/**
- * 住所シートから一致する住所を「全件」収集して返す
- * @returns {{isFound: boolean, address?: string, postalCode?: string, phone?: string, multiple?: boolean, candidates?: Object[]}}
- */
-function lookupAddress(ss, creatorId, realName, addressConfirmed) {
-  if (!addressConfirmed) {
-    return { isFound: false, address: "住所変更の申し出あり（個別チャット対応）" };
-  }
-
+function getAddressSheet_(ss) {
   const cfg = getConfig();
-  let sheet = ss.getSheetByName(cfg.SHEET_NAME_ADDRESS);
-  if (!sheet) sheet = ss.getSheetByName("住所管理シート");
-  if (!sheet) return { isFound: false, address: "住所シートが見つかりません" };
+  return ss.getSheetByName(cfg.SHEET_NAME_ADDRESS) || ss.getSheetByName("住所管理シート");
+}
 
-  const values = sheet.getDataRange().getDisplayValues();
-  if (values.length <= 1) return { isFound: false, address: "住所データなし" };
-
-  const headers = values[0].map(normalizeShippingHeader_);
+function readAddressSheetColumns_(headerRow) {
+  const headers = headerRow.map(normalizeShippingHeader_);
   let idCol = headers.indexOf("id");
   if (idCol === -1) {
     idCol = headers.findIndex(header => /^(?:tiktok|クリエイター|アカウント|ユーザー)id$/.test(header));
   }
   if (idCol === -1) idCol = headers.indexOf("アカウント名");
-  const nameCol = headers.findIndex(header => /^(?:お?名前|氏名|宛名|クリエイター名)$/.test(header));
-  const addressCol = headers.findIndex(header => /^(?:(?:お?届け先|発送先|配送先)(?:住所)?|住所)$/.test(header));
-  const postalCol = headers.findIndex(isPostalCodeHeader_);
-  const phoneCol = headers.findIndex(isPhoneHeader_);
-  if (addressCol < 0 || (idCol < 0 && nameCol < 0)) {
-    return { isFound: false, address: "住所シートの1行目に「住所」と「ID」または「名前」の見出しが必要です。" };
+  return {
+    groupNameCol: headers.findIndex(header => /^(?:チャット)?グループ名$/.test(header)),
+    accountCol: headers.indexOf("アカウント名"),
+    idCol,
+    nameCol: headers.findIndex(header => /^(?:お?名前|氏名|宛名|クリエイター名)$/.test(header)),
+    postalCol: headers.findIndex(isPostalCodeHeader_),
+    addressCol: headers.findIndex(header => /^(?:(?:お?届け先|発送先|配送先)(?:住所)?|住所)$/.test(header)),
+    phoneCol: headers.findIndex(isPhoneHeader_),
+    lineIdCol: headers.findIndex(header => /^line_?(?:(?:user|ユーザー)_?)?id$/.test(header))
+  };
+}
+
+function normalizeCreatorIdKey_(value) {
+  return String(value || "").trim().toLowerCase().replace(/^@/, "");
+}
+
+function normalizeCreatorNameKey_(value) {
+  return String(value || "").trim().replace(/[\s\u3000]/g, "");
+}
+
+/** LINE IDとクリエイターIDの両方が一致する行だけを検索する。 */
+function findLinkedAddressRows_(values, cols, creatorId, userId) {
+  const targetId = normalizeCreatorIdKey_(creatorId);
+  const targetLineId = String(userId || "").trim().toLowerCase();
+  if (cols.idCol < 0 || cols.lineIdCol < 0 || !targetId || !/^u[0-9a-f]{32}$/.test(targetLineId)) return [];
+
+  const matches = [];
+  for (let i = 1; i < values.length; i++) {
+    const row = values[i];
+    if (normalizeCreatorIdKey_(row[cols.idCol]) === targetId &&
+        String(row[cols.lineIdCol] || "").trim().toLowerCase() === targetLineId) {
+      matches.push(i + 1);
+    }
+  }
+  return matches;
+}
+
+/** 必要なセルをまとめて保存し、APIの応答から保存結果を確認する。 */
+function writeAddressCells_(ss, sheet, rowNumber, fields) {
+  if (rowNumber > sheet.getMaxRows()) {
+    sheet.insertRowsAfter(sheet.getMaxRows(), rowNumber - sheet.getMaxRows());
+  }
+  const sheetName = "'" + sheet.getName().replace(/'/g, "''") + "'";
+  const data = fields.map(([column, value]) => ({
+    range: sheetName + "!" + sheet.getRange(rowNumber, column + 1).getA1Notation(),
+    values: [[value]]
+  }));
+  // RAWで先頭の0や文字列をそのまま保持する。各セルを1回のリクエストで更新する。
+  SpreadsheetApp.flush();
+  const result = Sheets.Spreadsheets.Values.batchUpdate({
+    valueInputOption: "RAW",
+    includeValuesInResponse: true,
+    responseValueRenderOption: "UNFORMATTED_VALUE",
+    data
+  }, ss.getId());
+  return result.responses?.length === fields.length && result.responses.every((update, i) =>
+    update.updatedData?.values?.[0]?.[0] === fields[i][1]);
+}
+
+/** 確認済みのLINE IDに紐づく住所を登録・更新する。 */
+function syncCreatorAddressSheet_(ss, data) {
+  if (!data.addressConfirmed && !data.address) {
+    // 住所未入力の旧フォームでは、従来どおり個別LINEで確認する。
+    return { success: true, status: "変更あり/初回" };
   }
 
-  const targetId   = String(creatorId || "").trim().toLowerCase().replace(/^@/, "");
-  const targetName = String(realName  || "").trim().replace(/[\s\u3000]/g, "");
+  const sheet = getAddressSheet_(ss);
+  if (!sheet) throw new Error("住所管理シートが見つかりません。担当者にご連絡ください。");
+
+  const values = sheet.getDataRange().getDisplayValues();
+  const cols = readAddressSheetColumns_(values[0] || []);
+  const requiredColumns = [cols.idCol, cols.nameCol, cols.postalCol, cols.addressCol, cols.phoneCol, cols.lineIdCol];
+  if (requiredColumns.some(column => column < 0)) {
+    throw new Error("住所管理シートの見出し（ID・氏名・郵便番号・住所・電話番号・LINEID）を確認してください。");
+  }
+
+  const matches = findLinkedAddressRows_(values, cols, data.creatorId, data.userId);
+  if (matches.length > 1) {
+    throw new Error("同じLINEアカウントとクリエイターIDで住所の登録が重複しています。担当者にご連絡ください。");
+  }
+  const existingRow = matches.length ? values[matches[0] - 1] : null;
+
+  if (data.addressConfirmed) {
+    const hasAddress = existingRow && [cols.addressCol, cols.postalCol, cols.phoneCol].every(column =>
+      String(existingRow[column] || "").trim());
+    const nameMatches = existingRow && normalizeCreatorNameKey_(existingRow[cols.nameCol]) === normalizeCreatorNameKey_(data.realName);
+    if (!hasAddress || !nameMatches) {
+      return {
+        success: false,
+        code: "ADDRESS_REQUIRED",
+        message: "このLINEアカウントとクリエイターIDでお届け先を確認できませんでした。今回のお届け先を入力してください。"
+      };
+    }
+    return { success: true, status: "変更なし" };
+  }
+
+  // LINE IDが未登録・異なる既存行は保持し、確認済みのIDで新たに登録する。
+  const targetRow = matches[0] || Math.max(2, sheet.getLastRow() + 1);
+  const fields = [
+    [cols.idCol, data.creatorId],
+    [cols.nameCol, data.realName],
+    [cols.postalCol, data.postalCode],
+    [cols.addressCol, data.address],
+    [cols.phoneCol, data.phone],
+    [cols.lineIdCol, data.userId]
+  ];
+  if (cols.groupNameCol >= 0 && data.groupName && !String(existingRow?.[cols.groupNameCol] || "").trim()) {
+    fields.push([cols.groupNameCol, String(data.groupName).trim()]);
+  }
+
+  try {
+    if (!writeAddressCells_(ss, sheet, targetRow, fields)) throw new Error("住所保存結果を確認できませんでした。");
+  } catch (error) {
+    // 住所や電話番号、LINE認証情報をエラーログに残さない。
+    throw new Error("お届け先を保存できませんでした。時間をおいて再度お試しください。");
+  }
+  return { success: true, status: "変更/初回（登録済）" };
+}
+
+/**
+ * 住所シートから一致する住所を「全件」収集して返す
+ * @returns {{isFound: boolean, address?: string, postalCode?: string, phone?: string, multiple?: boolean, candidates?: Object[]}}
+ */
+function lookupAddress(ss, creatorId, realName, addressConfirmed, userId) {
+  if (!addressConfirmed) {
+    return { isFound: false, address: "住所変更の申し出あり（個別チャット対応）" };
+  }
+
+  const sheet = getAddressSheet_(ss);
+  if (!sheet) return { isFound: false, address: "住所シートが見つかりません" };
+
+  const values = sheet.getDataRange().getDisplayValues();
+  if (values.length <= 1) return { isFound: false, address: "住所データなし" };
+
+  const cols = readAddressSheetColumns_(values[0]);
+  if (cols.addressCol < 0 || cols.idCol < 0 || cols.lineIdCol < 0) {
+    return { isFound: false, address: "住所シートの1行目に「住所」「ID」「LINEID」の見出しが必要です。" };
+  }
 
   const candidates = [];
-
-  for (let i = 1; i < values.length; i++) {
-    const rowId   = String(values[i][idCol]   || "").trim().toLowerCase().replace(/^@/, "");
-    const rowName = String(values[i][nameCol] || "").trim().replace(/[\s\u3000]/g, "");
-    const matched = (targetId   && rowId   && rowId   === targetId) ||
-                    (targetName && rowName && rowName === targetName);
-    if (!matched) continue;
-
-    const address = String(values[i][addressCol] || "").trim();
+  for (const rowNumber of findLinkedAddressRows_(values, cols, creatorId, userId)) {
+    const row = values[rowNumber - 1];
+    const address = String(row[cols.addressCol] || "").trim();
     if (!address) continue;
-    // ラベル（表示名）はシート行番号付きで区別できるようにする
-    const displayName = String(values[i][nameCol] || "").trim() || creatorId || "不明";
+    const displayName = (cols.nameCol >= 0 ? String(row[cols.nameCol] || "").trim() : "") || realName || creatorId || "不明";
     candidates.push({
-      label: displayName + "（" + (i + 1) + "行目）",
+      label: displayName + "（" + rowNumber + "行目）",
       address,
-      postalCode: String(values[i][postalCol] || "").trim(),
-      phone: String(values[i][phoneCol] || "").trim()
+      postalCode: cols.postalCol >= 0 ? String(row[cols.postalCol] || "").trim() : "",
+      phone: cols.phoneCol >= 0 ? String(row[cols.phoneCol] || "").trim() : ""
     });
   }
 
   if (candidates.length === 0) {
-    return { isFound: false, address: "シート未登録（個人チャットで確認）" };
+    return { isFound: false, address: "LINE IDとクリエイターIDに一致する住所が未登録です。申請者に住所入力を依頼してください。" };
   }
   if (candidates.length === 1) {
     return { isFound: true, ...candidates[0] };
@@ -1104,7 +1278,7 @@ function resolveShopInfo(ss, groupId) {
     }
   }
 
-  return { shopName, notifyGroupId, shopSheetUrl };
+  return { shopName, groupName: groupName || "", notifyGroupId, shopSheetUrl };
 }
 
 function extractUrlFromCell(cellRange) {
@@ -1596,11 +1770,13 @@ function approvePendingRows_(checkedOnly) {
 
     const creatorId = row[columns.creatorId - 1];
     const realName = row[columns.realName - 1];
-    const addressConfirmed = String(row[columns.addrCheck - 1] || "").includes("変更なし");
-    const destinationKey = JSON.stringify([requestId, creatorId, realName, addressConfirmed]);
+    const userId = String(row[columns.userId - 1] || "").trim();
+    const addrCheckText = String(row[columns.addrCheck - 1] || "");
+    const addressConfirmed = addrCheckText.includes("変更なし") || addrCheckText.includes("登録済");
+    const destinationKey = JSON.stringify([requestId, creatorId, realName, addressConfirmed, userId]);
     let request = requests.get(destinationKey);
     if (!request) {
-      request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed) };
+      request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed, userId) };
       requests.set(destinationKey, request);
     }
     request.rows.push({ rowIndex, key: approvalRowKey_(row, columns), requiresCheck: checkedOnly });
@@ -1637,7 +1813,7 @@ function approvePendingRows_(checkedOnly) {
 }
 
 function approvalRowKey_(row, columns) {
-  return JSON.stringify(["reqId", "recvAt", "shopName", "creatorId", "realName", "addrCheck",
+  return JSON.stringify(["reqId", "recvAt", "shopName", "creatorId", "realName", "userId", "addrCheck",
     "prodName", "prodUrl", "prodVar", "prodDetail", "groupId"].map(key => String(row[columns[key] - 1] ?? "")));
 }
 
