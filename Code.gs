@@ -726,7 +726,12 @@ function appendPendingRecords(ss, data, addressStatus) {
     const rowData = layout.order.map(key => sheetLiteral_(fields[key] ?? ""));
     const targetRow = findFirstEmptyRowInPending(sheet, columns);
     if (targetRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
-    sheet.getRange(targetRow, 1, 1, rowData.length).setValues([rowData]);
+    // データ行削除後に見出しの白文字や背景が継承されても、通常のデータ行の書式に戻す。
+    sheet.getRange(targetRow, 1, 1, rowData.length)
+      .setBackground(null)
+      .setFontColor("#1e293b")
+      .setFontWeight("normal")
+      .setValues([rowData]);
     sheet.getRange(targetRow, columns.recvAt).setNumberFormat(PENDING_RECEIPT_DATE_FORMAT);
     if (!p.url) updatePendingStatus(sheet, columns.status, targetRow, fields.status);
     // 承認列のチェックボックスと書式を保証
@@ -738,6 +743,7 @@ function appendPendingRecords(ss, data, addressStatus) {
 
 function findFirstEmptyRowInPending(sheet, columns) {
   const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 2;
   const times = sheet.getRange(1, columns.recvAt, lastRow, 1).getValues();
   const ids = sheet.getRange(1, columns.reqId, lastRow, 1).getValues();
   for (let index = 1; index < lastRow; index++) {
