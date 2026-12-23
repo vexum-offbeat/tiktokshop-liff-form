@@ -17,7 +17,7 @@
 // SHEET_NAME_SHOP_MASTER  店舗マスタのタブ名               店舗発送依頼先情報
 // REMINDER_DAYS           承認から初回リマインドまでの日数  5
 // AFFILIATE_REMINDER_INTERVAL_DAYS  2回目以降の間隔（日）    7
-// AFFILIATE_REMINDER_MAX_SENDS      初回を含む送信上限       3
+// AFFILIATE_REMINDER_MAX_SENDS      初回を含む送信上限       1（2・3回目はいったん停止）
 // ====================================================================
 
 function getConfig() {
@@ -31,7 +31,7 @@ function getConfig() {
     AFFILIATE_INFO_TEXT:       props.getProperty("AFFILIATE_URL")          || "",
     REMINDER_DAYS:             positiveReminderSetting_(props.getProperty("REMINDER_DAYS"), 5),
     AFFILIATE_REMINDER_INTERVAL_DAYS: positiveReminderSetting_(props.getProperty("AFFILIATE_REMINDER_INTERVAL_DAYS"), 7),
-    AFFILIATE_REMINDER_MAX_SENDS: positiveReminderSetting_(props.getProperty("AFFILIATE_REMINDER_MAX_SENDS"), 3)
+    AFFILIATE_REMINDER_MAX_SENDS: positiveReminderSetting_(props.getProperty("AFFILIATE_REMINDER_MAX_SENDS"), 1)
   };
 }
 
@@ -54,7 +54,7 @@ function initializeScriptProperties() {
     "SHEET_NAME_SHOP_MASTER":"\u5e97\u8217\u767a\u9001\u4f9d\u983c\u5148\u60c5\u5831",
     "REMINDER_DAYS":         "5",
     "AFFILIATE_REMINDER_INTERVAL_DAYS": "7",
-    "AFFILIATE_REMINDER_MAX_SENDS": "3"
+    "AFFILIATE_REMINDER_MAX_SENDS": "1"
   };
 
   const toSet = {}, skipped = [], added = [];
@@ -918,7 +918,8 @@ function checkAndSendReminders() {
       const affiliateUrl = affiliateTikTokUrl_(row[columns.affiliateUrl - 1]) ||
         affiliateTikTokUrl_(row[columns.prodUrl - 1]);
       const count = Number(row[columns.remindCount - 1]) || 0;
-      const maxSends = affiliateUrl ? cfg.AFFILIATE_REMINDER_MAX_SENDS : 1;
+      // 紹介後の重複送信を防ぐため、いったん初回リマインド（1回）のみ送信する。
+      const maxSends = 1;
       if (count >= maxSends) continue;
 
       const link = affiliateUrl || cfg.AFFILIATE_INFO_TEXT;
