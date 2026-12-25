@@ -1630,6 +1630,29 @@ function findMonthlyShippingSheet_(sheets, approvedAt) {
   return { sheet: bestSheet, hasMonthlySheets };
 }
 
+function nextShippingRow_(sheet, headerRow, lastRow, blocks) {
+  // 空文字を返す数式も上書きしない。途中の空行は埋めず末尾に追記する。
+  const batchSize = 1000;
+  for (let bottom = lastRow; bottom > headerRow; bottom -= batchSize) {
+    const top = Math.max(headerRow + 1, bottom - batchSize + 1);
+    let lastUsed = top - 1;
+    for (const { start, end } of blocks) {
+      const range = sheet.getRange(top, start + 1, bottom - top + 1, end - start);
+      const values = range.getValues();
+      const formulas = range.getFormulas();
+      for (let i = values.length - 1; top + i > lastUsed; i--) {
+        if (values[i].some(value => value !== "") || formulas[i].some(Boolean)) {
+          lastUsed = top + i;
+          break;
+        }
+      }
+      if (lastUsed === bottom) break;
+    }
+    if (lastUsed >= top) return lastUsed + 1;
+  }
+  return headerRow + 1;
+}
+
 function appendToShopExternalSheet(shopSheetUrl, data) {
   if (!shopSheetUrl) return null;
   try {
@@ -1669,7 +1692,19 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
 
     const { headers, columns: cols } = header;
     const dateStr = formatShortDateMD(data.approvedAt);
-    const startRow = Math.max(lastRow, header.row) + 1;
+    // 店舗の管理列を除き、連続する転記列をまとめて読み書きする。
+    const blocks = [];
+    const shippingColumns = [cols.dateCol, cols.creatorCol, cols.nameCol, cols.addrCol,
+      cols.postalCol, cols.phoneCol, cols.prodCol, cols.urlCol, cols.varCol, cols.detailCol];
+    for (const column of shippingColumns.filter(c => c >= 0).sort((a, b) => a - b)) {
+      const previous = blocks[blocks.length - 1];
+      if (previous && previous.end === column) {
+        previous.end++;
+      } else {
+        blocks.push({ start: column, end: column + 1 });
+      }
+    }
+    const startRow = nextShippingRow_(targetSheet, header.row, lastRow, blocks);
 
     let products = data.products;
     if (!products || !Array.isArray(products) || products.length === 0) {
@@ -1684,7 +1719,13 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       if (cols.addrCol    !== -1) row[cols.addrCol]    = data.address    || "";
       if (cols.postalCol  !== -1) row[cols.postalCol]  = data.postalCode || "";
       if (cols.phoneCol   !== -1) row[cols.phoneCol]   = data.phone      || "";
-      if (cols.prodCol    !== -1) row[cols.prodCol]    = p.name          || "";
+      if (cols.prodCol !== -1) {
+        const name = p.name || "";
+        const url = (p.url || "").trim();
+        row[cols.prodCol] = cols.urlCol === -1 && url && url !== "-"
+          ? [name.trim(), url].filter(Boolean).join(" ")
+          : name;
+      }
       if (cols.urlCol     !== -1) row[cols.urlCol]     = p.url           || "-";
       if (cols.varCol     !== -1) row[cols.varCol]     = p.variation     || "-";
       if (cols.detailCol  !== -1) row[cols.detailCol]  = p.details       || "-";
@@ -1728,7 +1769,10 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
       cols.prodCol, cols.urlCol, cols.varCol, cols.detailCol]) {
       if (column !== -1) targetSheet.getRange(startRow, column + 1, outputRows.length, 1).setNumberFormat("@");
     }
-    targetSheet.getRange(startRow, 1, outputRows.length, outputRows[0].length).setValues(outputRows);
+    for (const { start, end } of blocks) {
+      const values = outputRows.map(row => row.slice(start, end));
+      targetSheet.getRange(startRow, start + 1, values.length, end - start).setValues(values);
+    }
 
     // 転記先の列が元々yyyy/MM/dd形式等にフォーマットされていても「10/10」形式で表示されるようにする
     const writtenDateCol = cols.dateCol;
