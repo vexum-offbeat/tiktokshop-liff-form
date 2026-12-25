@@ -20,11 +20,10 @@
 // AFFILIATE_REMINDER_MAX_SENDS      初回を含む送信上限       1（2・3回目はいったん停止）
 // ====================================================================
 
-function getConfig() {
+function getConfig_() {
   const props = PropertiesService.getScriptProperties();
   return {
     SPREADSHEET_ID:            props.getProperty("SPREADSHEET_ID")         || "10v-c76tg20i5sSzIM6T7-QQ7kTNLPiNOZhvF0A8NDVg",
-    LINE_CHANNEL_ACCESS_TOKEN: props.getProperty("LINE_CHANNEL_TOKEN")     || "",
     SHEET_NAME_PENDING:        props.getProperty("SHEET_NAME_PENDING")     || "\u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8",
     SHEET_NAME_ADDRESS:        props.getProperty("SHEET_NAME_ADDRESS")     || "\u30af\u30ea\u30a8\u30a4\u30bf\u30fc\u30fb\u4ee3\u7406\u5e97\u30b5\u30f3\u30d7\u30eb\u30ea\u30b9\u30c8",
     SHEET_NAME_SHOP_MASTER:    props.getProperty("SHEET_NAME_SHOP_MASTER") || "\u5e97\u8217\u767a\u9001\u4f9d\u983c\u5148\u60c5\u5831",
@@ -41,6 +40,7 @@ function getConfig() {
  * すでに設定済みのプロパティは上書きしません
  */
 function initializeScriptProperties() {
+  requireManagementSheet_();
   const props   = PropertiesService.getScriptProperties();
   const current = props.getProperties();
 
@@ -75,8 +75,18 @@ function initializeScriptProperties() {
   Logger.log("\u5b8c\u4e86\uff01GAS\u306e\u300c\u30d7\u30ed\u30b8\u30a7\u30af\u30c8\u306e\u8a2d\u5b9a > \u30b9\u30af\u30ea\u30d7\u30c8\u30d7\u30ed\u30d1\u30c6\u30a3\u300d\u3067\u5185\u5bb9\u3092\u78ba\u8a8d\u30fb\u7de8\u96c6\u3067\u304d\u307e\u3059\u3002");
 }
 
-function getSpreadsheet() {
-  const cfg = getConfig();
+// 管理シートに紐づくメニュー・ダイアログ専用。WebアプリではUIを取得できない。
+// 実行者をメール一覧で管理せず、コンテナの編集権限を使う。openByIdで代用しない。
+function requireManagementSheet_() {
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (!active || active.getId() !== getConfig_().SPREADSHEET_ID.trim() || !SpreadsheetApp.getUi()) {
+    throw new Error("管理用スプレッドシートから操作してください。");
+  }
+  return active;
+}
+
+function getSpreadsheet_() {
+  const cfg = getConfig_();
   if (cfg.SPREADSHEET_ID && cfg.SPREADSHEET_ID.trim()) {
     try { return SpreadsheetApp.openById(cfg.SPREADSHEET_ID.trim()); }
     catch (e) { Logger.log("openById failed: " + e.toString()); }
@@ -87,7 +97,7 @@ function getSpreadsheet() {
     "\u30b9\u30d7\u30ec\u30c3\u30c9\u30b7\u30fc\u30c8\u3092\u958b\u3051\u307e\u305b\u3093\u3067\u3057\u305f\u3002" +
     "GAS\u306e\u300c\u30d7\u30ed\u30b8\u30a7\u30af\u30c8\u306e\u8a2d\u5b9a > \u30b9\u30af\u30ea\u30d7\u30c8\u30d7\u30ed\u30d1\u30c6\u30a3\u300d\u3067" +
     "SPREADSHEET_ID\u3092\u8a2d\u5b9a\u3057\u3066\u304f\u3060\u3055\u3044\u3002" +
-    "\u73fe\u5728\u306eID: " + (getConfig().SPREADSHEET_ID || "\u672a\u8a2d\u5b9a")
+    "\u73fe\u5728\u306eID: " + (getConfig_().SPREADSHEET_ID || "\u672a\u8a2d\u5b9a")
   );
 }
 
@@ -97,10 +107,10 @@ function getSpreadsheet() {
 
 function doGet(e) {
   if (e && e.parameter && e.parameter.action === "brands") {
-    return createJsonResponse(getBrandList());
+    return createJsonResponse_(getBrandList_());
   }
   const liffId = PropertiesService.getScriptProperties().getProperty("LIFF_ID") || "";
-  const brandList = getBrandList();
+  const brandList = getBrandList_();
   const html = HtmlService.createHtmlOutputFromFile("index")
     .setTitle("\u5546\u54c1\u30b5\u30f3\u30d7\u30eb\u767a\u9001\u30fb\u7d39\u4ecb\u53d7\u4ed8\u30d5\u30a9\u30fc\u30e0")
     .addMetaTag("viewport", "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no")
@@ -179,27 +189,34 @@ function sheetLiteral_(value) {
   return typeof value === "string" && /^\s*=/.test(value) ? "'" + value : value;
 }
 
-function submitShippingRequest(data) { return processRequestData(data); }
+function submitShippingRequest(data) { return processRequestData_(data); }
 
-// 申請前の照合では、LINEで確認した本人の登録状況だけを返す。
+// LINEの発行元と有効期限を検証し、本人のユーザーIDだけを使う。
+function verifiedLineUserId_(token) {
+  if (typeof token !== "string" || !token) return null;
+  const verified = UrlFetchApp.fetch("https://api.line.me/oauth2/v2.1/verify?access_token=" +
+    encodeURIComponent(token), { muteHttpExceptions: true });
+  if (verified.getResponseCode() !== 200) return null;
+  const info = JSON.parse(verified.getContentText());
+  if (String(info.client_id) !== "2013216767" || !(info.expires_in > 0)) return null;
+  const profile = UrlFetchApp.fetch("https://api.line.me/v2/profile", {
+    headers: { Authorization: "Bearer " + token }, muteHttpExceptions: true
+  });
+  if (profile.getResponseCode() !== 200) return null;
+  const userId = JSON.parse(profile.getContentText()).userId;
+  if (!/^U[0-9a-f]{32}$/i.test(userId)) return null;
+  return userId;
+}
+
 function checkDeliveryStatus(data) {
   try {
     const token = data.accessToken;
-    if (typeof token !== "string" || !token || !normalizeCreatorIdKey_(data.creatorId) ||
+    if (!normalizeCreatorIdKey_(data.creatorId) ||
         !normalizeCreatorNameKey_(data.realName)) return { success: false };
-    const verified = UrlFetchApp.fetch("https://api.line.me/oauth2/v2.1/verify?access_token=" +
-      encodeURIComponent(token), { muteHttpExceptions: true });
-    if (verified.getResponseCode() !== 200) return { success: false };
-    const info = JSON.parse(verified.getContentText());
-    if (String(info.client_id) !== "2013216767" || !(info.expires_in > 0)) return { success: false };
-    const profile = UrlFetchApp.fetch("https://api.line.me/v2/profile", {
-      headers: { Authorization: "Bearer " + token }, muteHttpExceptions: true
-    });
-    if (profile.getResponseCode() !== 200) return { success: false };
-    const userId = JSON.parse(profile.getContentText()).userId;
-    if (!/^U[0-9a-f]{32}$/i.test(userId)) return { success: false };
+    const userId = verifiedLineUserId_(token);
+    if (!userId) return { success: false };
     const identity = { creatorId: data.creatorId, realName: data.realName, userId };
-    const record = readDeliveryRecord_(getSpreadsheet(), identity);
+    const record = readDeliveryRecord_(getSpreadsheet_(), identity);
     return { success: true, registered: resolveDeliveryStatus_(record, identity).success };
   } catch (error) {
     return { success: false };
@@ -248,11 +265,11 @@ function resolveDeliveryStatus_({ values, cols, existingRow }, data) {
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
-    if (data?.action === "checkDeliveryStatus") return createJsonResponse(checkDeliveryStatus(data));
-    return createJsonResponse(processRequestData(data));
+    if (data?.action === "checkDeliveryStatus") return createJsonResponse_(checkDeliveryStatus(data));
+    return createJsonResponse_(processRequestData_(data));
   } catch (err) {
     Logger.log("doPost: invalid request");
-    return createJsonResponse({ success: false, message: "申請データを読み取れませんでした。フォームを開き直してください。" });
+    return createJsonResponse_({ success: false, message: "申請データを読み取れませんでした。フォームを開き直してください。" });
   }
 }
 
@@ -260,7 +277,7 @@ function doPost(e) {
 // \u30d5\u30a9\u30fc\u30e0\u9001\u4fe1\u51e6\u7406\uff08\u30af\u30ea\u30a8\u30a4\u30bf\u30fcDB + \u627f\u8a8d\u5f85\u3061\u30b7\u30fc\u30c8\u306b\u66f8\u304f\u3060\u3051\uff09
 // =============================================
 
-function processRequestData(data) {
+function processRequestData_(data) {
   try {
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new Error("申請データの形式が正しくありません。");
@@ -287,9 +304,18 @@ function processRequestData(data) {
       throw new Error("郵便番号・住所・電話番号をすべて入力してください。");
     }
 
-    const ss = getSpreadsheet();
+    // 旧フォームの住所確認通知は、確認したLINE本人にだけ送る。
+    const needsAddressMessage = !data.addressConfirmed && !data.address;
+    if (needsAddressMessage) {
+      try {
+        if (verifiedLineUserId_(data.accessToken) !== data.userId) return { success: false, message: "LINEの本人確認ができませんでした。フォームを開き直してください。" };
+      } catch (error) {
+        return { success: false, message: "LINEの本人確認に失敗しました。時間をおいて再度お試しください。" };
+      }
+    }
+    const ss = getSpreadsheet_();
 
-    const shopInfo = resolveShopInfo(ss, data.groupId);
+    const shopInfo = resolveShopInfo_(ss, data.groupId);
     data.shopName          = shopInfo.shopName;
     data.groupName         = shopInfo.groupName || "";
     data.shopNotifyGroupId = shopInfo.notifyGroupId;
@@ -318,20 +344,20 @@ function processRequestData(data) {
     try {
       const addressResult = syncCreatorAddressSheet_(ss, data);
       if (!addressResult.success) return addressResult;
-      appendPendingRecords(ss, data, addressResult.status);
+      appendPendingRecords_(ss, data, addressResult.status);
       SpreadsheetApp.flush();
     } finally {
       pendingLock.releaseLock();
     }
 
     // フォームに住所入力がない未確認案件のみ、フォーム送信直後にクリエイターへLINE自動送信
-    if (!data.addressConfirmed && !String(data.address || "").trim()) {
+    if (needsAddressMessage) {
       const targetId = String(data.userId || "").trim();
       if (/^U[0-9a-f]{32}$/i.test(targetId)) {
         const addrRequestMsg =
           "\u4f4f\u6240\u5909\u66f4\u306e\u3054\u9023\u7d61\u3042\u308a\u304c\u3068\u3046\u3054\u3056\u3044\u307e\u3059\u3002\n" +
           "\u6050\u308c\u5165\u308a\u307e\u3059\u304c\u3001\u304a\u5c4a\u3051\u5148\u306e\u3054\u4f4f\u6240\u3092\u3053\u3061\u3089\u306e\u30c1\u30e3\u30c3\u30c8\u306b\u3054\u8a18\u5165\u304f\u3060\u3055\u3044\u3002";
-        pushLineMessage(targetId, addrRequestMsg);
+        pushLineMessage_(targetId, addrRequestMsg);
         Logger.log("Address request sent to: " + targetId);
       } else {
         Logger.log("Address request skipped: No valid individual LINE user ID");
@@ -438,7 +464,8 @@ function formatPendingTextFields_(sheet, columns, startRow, rowCount) {
 
 /** 公開中の受付を更新した後に実行する、既存シートの列移行。 */
 function migratePendingColumns() {
-  const sheet = getSpreadsheet().getSheetByName(getConfig().SHEET_NAME_PENDING);
+  requireManagementSheet_();
+  const sheet = getSpreadsheet_().getSheetByName(getConfig_().SHEET_NAME_PENDING);
   if (!sheet) throw new Error("承認待ちシートが見つかりません。");
   migratePendingSheet_(sheet);
 }
@@ -506,8 +533,8 @@ function formatPendingReceiptDates_(sheet, column) {
  * @param {{address: string, postalCode?: string, phone?: string}|string} selectedAddress 確定した発送先
  * @returns {{ success: boolean, message: string }}
  */
-function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedRows) {
-  const cfg  = getConfig();
+function executeApproval_(ss, pendingSheet, requestId, selectedAddress, selectedRows) {
+  const cfg  = getConfig_();
   const destination = typeof selectedAddress === "string" ? { address: selectedAddress } : selectedAddress || {};
   const lock = LockService.getScriptLock();
   try { lock.waitLock(10000); }
@@ -564,7 +591,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
         pendingSheet.getRange(row.rowIndex, columns.prodUrl).setValue(resolved.url);
       }
       if (!row.productUrl) {
-        updatePendingStatus(pendingSheet, columns.status, row.rowIndex, "《要対応》商品リンク要確認");
+        updatePendingStatus_(pendingSheet, columns.status, row.rowIndex, "《要対応》商品リンク要確認");
         unresolvedRows.push(row.rowIndex);
       }
     });
@@ -576,7 +603,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
     const missingBrands = [];
     const resolvedItems = targetRows.map(r => {
       const brandName = String(r.rowData[columns.shopName - 1] || "").trim();
-      const shopInfo = resolveShopInfoByName(ss, brandName);
+      const shopInfo = resolveShopInfoByName_(ss, brandName);
       const url = shopInfo.shopSheetUrl || "";
       if (!shopInfo.found) {
         missingBrands.push({ rowIndex: r.rowIndex, brandName: brandName || "（未入力）", issue: shopInfo.issue });
@@ -590,7 +617,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
     });
 
     if (missingBrands.length > 0) {
-      missingBrands.forEach(m => updatePendingStatus(pendingSheet, columns.status, m.rowIndex, "《要対応》" + m.issue));
+      missingBrands.forEach(m => updatePendingStatus_(pendingSheet, columns.status, m.rowIndex, "《要対応》" + m.issue));
       return {
         success: false,
         message: "発送先の店舗を特定できませんでした。\n" + missingBrands.map(m => m.rowIndex + "行目 " + m.brandName + "（" + m.issue + "）").join("\n")
@@ -598,7 +625,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
     }
 
     // 二重実行防止
-    targetRows.forEach(r => updatePendingStatus(pendingSheet, columns.status, r.rowIndex, "処理中..."));
+    targetRows.forEach(r => updatePendingStatus_(pendingSheet, columns.status, r.rowIndex, "処理中..."));
     SpreadsheetApp.flush();
 
     // 同じ発送シートURL（シートなしの店舗はマスタ店舗名）ごとにグループ化
@@ -650,7 +677,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
           pendingSheet.getRange(idx, columns.remindDate).setValue(reminderDateStr);
           pendingSheet.getRange(idx, columns.remindSent).setValue("未");
           pendingSheet.getRange(idx, columns.approval).setValue(true);
-          updatePendingStatus(pendingSheet, columns.status, idx, "チャット依頼済");
+          updatePendingStatus_(pendingSheet, columns.status, idx, "チャット依頼済");
         });
         SpreadsheetApp.flush();
 
@@ -667,15 +694,15 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
           "発送シートなし（チャット送信用文面を作成）",
           ...approvedProducts
         ].join("\n"));
-        Logger.log("executeApproval: " + requestId + " / brand: " + shopName + " / chat-only / remind: " + reminderDateStr);
+        Logger.log("executeApproval_: " + requestId + " / brand: " + shopName + " / chat-only / remind: " + reminderDateStr);
         return;
       }
 
       // 店舗外部発送シートへ転記
-      const shopWriteRes = appendToShopExternalSheet(shopSheetUrl, data);
+      const shopWriteRes = appendToShopExternalSheet_(shopSheetUrl, data);
       if (!shopWriteRes || !shopWriteRes.success) {
         const errMsg = shopWriteRes?.pendingStatus || "《要対応》店舗シート書き込み失敗（権限/URL確認）";
-        groupItems.forEach(it => updatePendingStatus(pendingSheet, columns.status, it.row.rowIndex, errMsg));
+        groupItems.forEach(it => updatePendingStatus_(pendingSheet, columns.status, it.row.rowIndex, errMsg));
         const productNames = products.map(product => product.name || "商品名未入力");
         failedMessages.push([
           "【" + shopName + "】",
@@ -693,7 +720,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
         pendingSheet.getRange(idx, columns.remindDate).setValue(reminderDateStr);
         pendingSheet.getRange(idx, columns.remindSent).setValue("未");
         pendingSheet.getRange(idx, columns.approval).setValue(true);
-        updatePendingStatus(pendingSheet, columns.status, idx, "転記済");
+        updatePendingStatus_(pendingSheet, columns.status, idx, "転記済");
       });
       SpreadsheetApp.flush();
 
@@ -716,7 +743,7 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
         ...writtenProducts,
         "記入項目　" + shopWriteRes.writtenHeaders.join("、")
       ].join("\n"));
-      Logger.log("executeApproval: " + requestId + " / brand: " + shopName + " / shop: " + shopWriteRes.rowText + " / remind: " + reminderDateStr);
+      Logger.log("executeApproval_: " + requestId + " / brand: " + shopName + " / shop: " + shopWriteRes.rowText + " / remind: " + reminderDateStr);
     });
 
     if (failedMessages.length > 0) {
@@ -745,20 +772,20 @@ function executeApproval(ss, pendingSheet, requestId, selectedAddress, selectedR
   }
 }
 
-// processApprovedRequest は executeApproval に統合しました（後方互換のためエイリアスを残す）
-function processApprovedRequest(ss, pendingSheet, requestId) {
-  Logger.log("processApprovedRequest: このメソッドは廃止予定です。executeApproval を使ってください。");
+// processApprovedRequest_ は executeApproval_ に統合しました（後方互換のためエイリアスを残す）
+function processApprovedRequest_(ss, pendingSheet, requestId) {
+  Logger.log("processApprovedRequest_: このメソッドは廃止予定です。executeApproval_ を使ってください。");
 }
 
 // =============================================
 // 承認待ちシートに書き込み（1商品1行）
 // =============================================
 
-function appendPendingRecords(ss, data, addressStatus) {
-  const cfg = getConfig();
+function appendPendingRecords_(ss, data, addressStatus) {
+  const cfg = getConfig_();
   let sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   if (!sheet) {
-    formatPendingSheet();
+    formatPendingSheet_();
     sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   }
 
@@ -774,7 +801,7 @@ function appendPendingRecords(ss, data, addressStatus) {
 
     if (p.brand) {
       rowShopName = p.brand;
-      const info = resolveShopInfoByName(ss, p.brand);
+      const info = resolveShopInfoByName_(ss, p.brand);
       if (info) {
         if (info.shopSheetUrl)  rowShopUrl = info.shopSheetUrl;
         if (info.notifyGroupId) rowGroupId = info.notifyGroupId;
@@ -800,7 +827,7 @@ function appendPendingRecords(ss, data, addressStatus) {
       reqId: data.requestId
     };
     const rowData = layout.order.map(key => sheetLiteral_(fields[key] ?? ""));
-    const targetRow = findFirstEmptyRowInPending(sheet, columns);
+    const targetRow = findFirstEmptyRowInPending_(sheet, columns);
     if (targetRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
     formatPendingTextFields_(sheet, columns, targetRow, 1);
     // データ行削除後に見出しの白文字や背景が継承されても、通常のデータ行の書式に戻す。
@@ -810,7 +837,7 @@ function appendPendingRecords(ss, data, addressStatus) {
       .setFontWeight("normal")
       .setValues([rowData]);
     sheet.getRange(targetRow, columns.recvAt).setNumberFormat(PENDING_RECEIPT_DATE_FORMAT);
-    if (!p.url) updatePendingStatus(sheet, columns.status, targetRow, fields.status);
+    if (!p.url) updatePendingStatus_(sheet, columns.status, targetRow, fields.status);
     // 承認列のチェックボックスと書式を保証
     sheet.getRange(targetRow, columns.approval).setDataValidation(
       SpreadsheetApp.newDataValidation().requireCheckbox().build()
@@ -818,7 +845,7 @@ function appendPendingRecords(ss, data, addressStatus) {
   });
 }
 
-function findFirstEmptyRowInPending(sheet, columns) {
+function findFirstEmptyRowInPending_(sheet, columns) {
   const lastRow = sheet.getLastRow();
   if (lastRow < 2) return 2;
   const times = sheet.getRange(1, columns.recvAt, lastRow, 1).getValues();
@@ -833,7 +860,7 @@ function isApprovedPendingStatus_(statusText) {
   return statusText === "\u8ee2\u8a18\u6e08" || statusText === "\u30c1\u30e3\u30c3\u30c8\u4f9d\u983c\u6e08";
 }
 
-function updatePendingStatus(sheet, statusColumn, rowIndex, statusText) {
+function updatePendingStatus_(sheet, statusColumn, rowIndex, statusText) {
   const cell = sheet.getRange(rowIndex, statusColumn);
   cell.setValue(statusText);
   if      (isApprovedPendingStatus_(statusText))                              cell.setBackground("#dcfce7").setFontColor("#166534").setFontWeight("bold");
@@ -847,8 +874,13 @@ function updatePendingStatus(sheet, statusColumn, rowIndex, statusText) {
  * GASエディタで「formatPendingSheet」を実行すると、ヘッダー・列幅・交互の背景色などが即時適用されます
  */
 function formatPendingSheet() {
-  const cfg = getConfig();
-  const ss  = getSpreadsheet();
+  requireManagementSheet_();
+  formatPendingSheet_();
+}
+
+function formatPendingSheet_() {
+  const cfg = getConfig_();
+  const ss  = getSpreadsheet_();
   let sheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   if (!sheet) {
     sheet = ss.insertSheet(cfg.SHEET_NAME_PENDING);
@@ -946,12 +978,13 @@ function formatPendingSheet() {
 // =============================================
 
 function setupApprovalTrigger() {
+  requireManagementSheet_();
   ScriptApp.getProjectTriggers().forEach(t => {
     if (t.getHandlerFunction() === "onApprovalEdit") ScriptApp.deleteTrigger(t);
   });
 
   ScriptApp.newTrigger("onApprovalEdit")
-    .forSpreadsheet(getSpreadsheet())
+    .forSpreadsheet(getSpreadsheet_())
     .onEdit()
     .create();
 
@@ -971,9 +1004,24 @@ function positiveReminderSetting_(value, fallback) {
   return Number.isInteger(number) && number > 0 ? number : fallback;
 }
 
-function checkAndSendReminders() {
-  const cfg = getConfig();
-  const sheet = getSpreadsheet().getSheetByName(cfg.SHEET_NAME_PENDING);
+function checkAndSendReminders(e) {
+  // 既存の時間主導トリガー名を維持。外部から渡されたイベントの形だけでは許可しない。
+  if (e && e.triggerUid) {
+    const installed = ScriptApp.getProjectTriggers().some(trigger =>
+      trigger.getHandlerFunction() === "checkAndSendReminders" &&
+      trigger.getTriggerSource() === ScriptApp.TriggerSource.CLOCK &&
+      trigger.getUniqueId() === String(e.triggerUid)
+    );
+    if (!installed) throw new Error("リマインドの実行元を確認できません。");
+  } else {
+    requireManagementSheet_();
+  }
+  return sendScheduledReminders_();
+}
+
+function sendScheduledReminders_() {
+  const cfg = getConfig_();
+  const sheet = getSpreadsheet_().getSheetByName(cfg.SHEET_NAME_PENDING);
   if (!sheet) return;
 
   const lock = LockService.getScriptLock();
@@ -1033,7 +1081,7 @@ function checkAndSendReminders() {
         attemptCell.setValue(now.getTime() + "|" + retryKey);
         SpreadsheetApp.flush();
       }
-      const statusCode = pushLineMessage(userId, remindText, retryKey);
+      const statusCode = pushLineMessage_(userId, remindText, retryKey);
       if (statusCode < 200 || statusCode >= 300) {
         if (statusCode !== 0 && statusCode < 500) attemptCell.clearContent();
         stateCell.setValue("送信失敗（次回確認）");
@@ -1062,7 +1110,7 @@ function checkAndSendReminders() {
 // =============================================
 
 function getAddressSheet_(ss) {
-  const cfg = getConfig();
+  const cfg = getConfig_();
   return ss.getSheetByName(cfg.SHEET_NAME_ADDRESS) || ss.getSheetByName("住所管理シート");
 }
 
@@ -1213,7 +1261,7 @@ function syncCreatorAddressSheet_(ss, data) {
  * 住所シートから一致する住所を「全件」収集して返す
  * @returns {{isFound: boolean, address?: string, postalCode?: string, phone?: string, multiple?: boolean, candidates?: Object[]}}
  */
-function lookupAddress(ss, creatorId, realName, addressConfirmed, userId, allowExistingAddress = false) {
+function lookupAddress_(ss, creatorId, realName, addressConfirmed, userId, allowExistingAddress = false) {
   if (!addressConfirmed) {
     return { isFound: false, address: "住所変更の申し出あり（個別チャット対応）" };
   }
@@ -1307,15 +1355,15 @@ function readShopMasterShippingUrl_(sheet, row, rowNumber, columns) {
       return url;
     }
   }
-  return extractUrlFromCell(sheet.getRange(rowNumber, columns.shipping + 1));
+  return extractUrlFromCell_(sheet.getRange(rowNumber, columns.shipping + 1));
 }
 
 /** 店舗名と別名を照合し、該当する一行から発送先を取得する。 */
-function resolveShopInfoByName(ss, brandName) {
+function resolveShopInfoByName_(ss, brandName) {
   const target = String(brandName || "").trim();
   if (!target) return { issue: "店舗名が空欄" };
 
-  const cfg = getConfig();
+  const cfg = getConfig_();
   const master = ss.getSheetByName(cfg.SHEET_NAME_SHOP_MASTER) || ss.getSheetByName("店舗マスタ");
   if (!master) return { issue: "店舗マスタが見つかりません" };
 
@@ -1364,7 +1412,7 @@ function isDropdownEnabled_(value) {
 /**
  * 登録されているブランド（店舗名）一覧を取得
  */
-function getBrandList() {
+function getBrandList_() {
   const cleanFallback = [
     "\u6728\u6751\u6d77\u7523", "\u4e00\u67f3", "\u30a2\u30ec\u30b0\u30ec\u30c3\u30c8", "welleg",
     "\u6176\u6d0b\u30a8\u30f3\u30b8\u30cb\u30a2", "\u30e9\u30c7\u30a3\u30a2\u30f3\u30cc",
@@ -1372,8 +1420,8 @@ function getBrandList() {
   ];
 
   try {
-    const ss = getSpreadsheet();
-    const cfg = getConfig();
+    const ss = getSpreadsheet_();
+    const cfg = getConfig_();
     const masterSheet = ss.getSheetByName(cfg.SHEET_NAME_SHOP_MASTER) || ss.getSheetByName("\u5e97\u8217\u30de\u30b9\u30bf");
     if (!masterSheet) return cleanFallback;
 
@@ -1398,18 +1446,18 @@ function getBrandList() {
     if (columns.dropdown >= 0 && checkedList.length > 0) return checkedList;
     return allList.length > 0 ? allList : cleanFallback;
   } catch (e) {
-    Logger.log("getBrandList error: " + e.toString());
+    Logger.log("getBrandList_ error: " + e.toString());
     return cleanFallback;
   }
 }
 
-function resolveShopInfo(ss, groupId) {
+function resolveShopInfo_(ss, groupId) {
   let shopName = "\u5e97\u8217\uff08\u672a\u7279\u5b9a\uff09", notifyGroupId = groupId || "", shopSheetUrl = null;
 
-  const groupName = groupId ? fetchLineGroupName(groupId) : null;
+  const groupName = groupId ? fetchLineGroupName_(groupId) : null;
   if (groupName) shopName = groupName;
 
-  const cfg = getConfig();
+  const cfg = getConfig_();
   let masterSheet = ss.getSheetByName(cfg.SHEET_NAME_SHOP_MASTER) || ss.getSheetByName("\u5e97\u8217\u30de\u30b9\u30bf");
 
   if (masterSheet) {
@@ -1434,7 +1482,7 @@ function resolveShopInfo(ss, groupId) {
   return { shopName, groupName: groupName || "", notifyGroupId, shopSheetUrl };
 }
 
-function extractUrlFromCell(cellRange) {
+function extractUrlFromCell_(cellRange) {
   if (!cellRange) return null;
   try {
     const richTextUrl = cellRange.getRichTextValue()?.getLinkUrl();
@@ -1480,7 +1528,7 @@ function extractUrlFromCell(cellRange) {
  * 日時（Date または "yyyy/MM/dd HH:mm(:ss)" 等）を "M/d"（例: "10/10"）に変換する。
  * 文字列に含まれる月・日を直接抽出し、タイムゾーンによる日付ずれを防ぐ。
  */
-function formatShortDateMD(dateInput) {
+function formatShortDateMD_(dateInput) {
   if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
     if (typeof Utilities !== "undefined" && Utilities.formatDate) {
       return Utilities.formatDate(dateInput, "Asia/Tokyo", "M/d");
@@ -1518,7 +1566,7 @@ function formatShortDateMD(dateInput) {
  * 転記先シートの見出しから各項目に対応する列インデックス（0始まり）を判定する。
  * 判定順を明確にし、「商品URL」が「商品名」に、「お届け先氏名」が「住所」に誤マッチするのを防ぐ。
  */
-function detectShopSheetColumns(headerRow) {
+function detectShopSheetColumns_(headerRow) {
   const cols = {
     dateCol: -1, creatorCol: -1, nameCol: -1, addrCol: -1, postalCol: -1, phoneCol: -1,
     prodCol: -1, urlCol: -1, varCol: -1, detailCol: -1
@@ -1596,7 +1644,7 @@ function findShippingHeader_(rows) {
   const commonLabels = /^(?:発送依頼日|依頼日|申請日|承認日|受付日|日付|日|date|商品名|商品|商品url|商品リンク|producturl|url|リンク|バリエーション|カラー|サイズ|規格|備考|詳細|要望|ご要望|詳細・ご要望|クリエイター(?:名|id)?|(?:tiktok)?アカウント(?:名|id)?|tiktok(?:名|id)?|id|(?:お?届け先|発送先|配送先)?(?:氏名|お?名前|宛名|ご?住所|お?届け先))$/;
   let best = null;
   rows.forEach((headers, index) => {
-    const columns = detectShopSheetColumns(headers);
+    const columns = detectShopSheetColumns_(headers);
     const matched = Object.values(columns).filter(column => column >= 0);
     if (!matched.length) return;
 
@@ -1702,7 +1750,7 @@ function nextShippingRow_(sheet, headerRow, lastRow, blocks, chinuyaTemplate = f
   return headerRow + 1;
 }
 
-function appendToShopExternalSheet(shopSheetUrl, data) {
+function appendToShopExternalSheet_(shopSheetUrl, data) {
   if (!shopSheetUrl) return null;
   try {
     const shopSS = SpreadsheetApp.openByUrl(shopSheetUrl);
@@ -1740,7 +1788,7 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
     }
 
     const { headers, columns: cols } = header;
-    const dateStr = formatShortDateMD(data.approvedAt);
+    const dateStr = formatShortDateMD_(data.approvedAt);
     // 店舗の管理列を除き、連続する転記列をまとめて読み書きする。
     const blocks = [];
     const shippingColumns = [cols.dateCol, cols.creatorCol, cols.nameCol, cols.addrCol,
@@ -1932,8 +1980,8 @@ function buildShopNotifications_(results) {
 // LINE Messaging API
 // =============================================
 
-function fetchLineGroupName(groupId) {
-  const token = getConfig().LINE_CHANNEL_ACCESS_TOKEN;
+function fetchLineGroupName_(groupId) {
+  const token = PropertiesService.getScriptProperties().getProperty("LINE_CHANNEL_TOKEN");
   if (!token) return null;
   try {
     const res = UrlFetchApp.fetch(
@@ -1945,10 +1993,10 @@ function fetchLineGroupName(groupId) {
   return null;
 }
 
-function pushLineMessage(toId, text, retryKey) {
-  const token = getConfig().LINE_CHANNEL_ACCESS_TOKEN;
+function pushLineMessage_(toId, text, retryKey) {
+  const token = PropertiesService.getScriptProperties().getProperty("LINE_CHANNEL_TOKEN");
   if (!token) {
-    Logger.log("pushLineMessage SKIPPED: LINE_CHANNEL_TOKEN is empty");
+    Logger.log("pushLineMessage_ SKIPPED: LINE_CHANNEL_TOKEN is empty");
     return -1;
   }
   try {
@@ -1971,7 +2019,7 @@ function pushLineMessage(toId, text, retryKey) {
   }
 }
 
-function createJsonResponse(obj) {
+function createJsonResponse_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
@@ -1981,6 +2029,7 @@ function createJsonResponse(obj) {
 // =============================================
 
 function onOpen(e) {
+  requireManagementSheet_();
   SpreadsheetApp.getUi()
     .createMenu("発送システム")
     .addItem("✅ チェックした行を一括承認する", "approveCheckedRows")
@@ -1994,7 +2043,7 @@ function onOpen(e) {
   const spreadsheet = e?.source;
   if (!spreadsheet) return;
 
-  const cfg = getConfig();
+  const cfg = getConfig_();
   if (spreadsheet.getId() !== cfg.SPREADSHEET_ID.trim()) return;
 
   try {
@@ -2023,9 +2072,9 @@ function approveSelectedRow() {
 }
 
 function approvePendingRows_(checkedOnly) {
+  const ss = requireManagementSheet_();
   const ui = SpreadsheetApp.getUi();
-  const ss = getSpreadsheet();
-  const cfg = getConfig();
+  const cfg = getConfig_();
   const sheet = SpreadsheetApp.getActiveSheet();
   if (!sheet || sheet.getName() !== cfg.SHEET_NAME_PENDING || sheet.getParent().getId() !== ss.getId()) {
     ui.alert("エラー", "管理用の承認待ちシートから承認してください。", ui.ButtonSet.OK);
@@ -2070,7 +2119,7 @@ function approvePendingRows_(checkedOnly) {
       skipped.push(rowIndex + "行目　" + reason);
       continue;
     }
-    const shopInfo = resolveShopInfoByName(ss, brand);
+    const shopInfo = resolveShopInfoByName_(ss, brand);
     if (!shopInfo.found) {
       skipped.push(label + "（" + shopInfo.issue + "）");
       continue;
@@ -2085,7 +2134,7 @@ function approvePendingRows_(checkedOnly) {
     const destinationKey = JSON.stringify([requestId, creatorId, realName, addressConfirmed, userId, allowExistingAddress]);
     let request = requests.get(destinationKey);
     if (!request) {
-      request = { requestId, rows: [], labels: [], address: lookupAddress(ss, creatorId, realName, addressConfirmed, userId, allowExistingAddress) };
+      request = { requestId, rows: [], labels: [], address: lookupAddress_(ss, creatorId, realName, addressConfirmed, userId, allowExistingAddress) };
       requests.set(destinationKey, request);
     }
     request.rows.push({ rowIndex, key: approvalRowKey_(row, columns), requiresCheck: checkedOnly });
@@ -2132,7 +2181,7 @@ function executeSelectedApprovals_(ss, sheet, jobs) {
       return { success: false, message: "承認行またはお届け先を確認してください。" };
     }
     try {
-      return executeApproval(ss, sheet, job.requestId, job.destination, job.rows);
+      return executeApproval_(ss, sheet, job.requestId, job.destination, job.rows);
     } catch (error) {
       Logger.log("承認処理でエラーが発生しました。");
       const rows = job.rows.map(row => row.rowIndex).join("、");
@@ -2249,6 +2298,7 @@ function saveLastApprovalResult_(result, skippedMessage) {
 }
 
 function reopenLastApprovalResult() {
+  requireManagementSheet_();
   const ui = SpreadsheetApp.getUi();
   const lock = LockService.getUserLock();
   if (!lock.tryLock(5000)) {
@@ -2279,6 +2329,7 @@ function reopenLastApprovalResult() {
 
 /** 同じ承認結果に属する文面のコピー状態だけを、保存済みの結果に反映する。 */
 function markApprovalMessageCopied(resultId, messageIndex) {
+  requireManagementSheet_();
   if (typeof resultId !== "string" || !Number.isInteger(messageIndex) || messageIndex < 0) return false;
   const lock = LockService.getUserLock();
   if (!lock.tryLock(5000)) return false;
@@ -2299,10 +2350,9 @@ function markApprovalMessageCopied(resultId, messageIndex) {
 }
 
 function doSelectedApprovals(jobs, skippedMessage) {
-  const ss = getSpreadsheet();
-  const active = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(getConfig().SHEET_NAME_PENDING);
-  if (!active || active.getId() !== ss.getId() || !sheet) {
+  const ss = requireManagementSheet_();
+  const sheet = ss.getSheetByName(getConfig_().SHEET_NAME_PENDING);
+  if (!sheet) {
     return { success: false, message: "管理用の承認待ちシートから承認してください。" };
   }
   const result = executeSelectedApprovals_(ss, sheet, jobs);
@@ -2310,7 +2360,7 @@ function doSelectedApprovals(jobs, skippedMessage) {
   return result;
 }
 
-function htmlEscape(str) {
+function htmlEscape_(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -2470,13 +2520,13 @@ function showApprovalResultDialog_(result, skippedMessage, shouldSave = true) {
 function showBatchAddressDialog_(requests, skippedMessage, title) {
   const requestsJson = JSON.stringify(requests).replace(/</g, "\\u003c");
   const sections = requests.map((request, index) => {
-    const labels = request.labels.map(htmlEscape).join("<br>");
+    const labels = request.labels.map(htmlEscape_).join("<br>");
     const choices = request.candidates.map((candidate, position) =>
       '<option value="' + position + '">' +
-        htmlEscape((candidate.label ? candidate.label + "　" : "") + formatDeliveryAddress_(candidate)) + '</option>'
+        htmlEscape_((candidate.label ? candidate.label + "　" : "") + formatDeliveryAddress_(candidate)) + '</option>'
     ).join("");
     const address = request.candidates.length === 1
-      ? '<p>お届け先　' + htmlEscape(formatDeliveryAddress_(request.candidates[0])) + '</p>'
+      ? '<p>お届け先　' + htmlEscape_(formatDeliveryAddress_(request.candidates[0])) + '</p>'
       : '<label>お届け先 <select id="address-' + index + '" required><option value="">住所を選択</option>' + choices + '</select></label>';
     return '<fieldset><legend>' + labels + '</legend>' + address + '</fieldset>';
   }).join("");
@@ -2486,7 +2536,7 @@ function showBatchAddressDialog_(requests, skippedMessage, title) {
     approvalResultStyles_() + 'fieldset{margin:0 0 12px;border:1px solid #cbd5e1}' +
     'select{max-width:100%;padding:4px}p{white-space:pre-wrap}' +
     '</style></head><body><div id="approval-confirmation"><h3>お届け先を確認して承認</h3>' +
-    '<form onsubmit="submitApproval(event)">' + sections + '<p>' + htmlEscape(skippedMessage.trim()) + '</p>' +
+    '<form onsubmit="submitApproval(event)">' + sections + '<p>' + htmlEscape_(skippedMessage.trim()) + '</p>' +
     '<button type="submit">表示した商品を承認する</button>' +
     '<button type="button" onclick="google.script.host.close()">キャンセル</button>' +
     '<p id="message" role="status"></p></form></div>' + approvalResultPanel_() + '<script>' +
@@ -2513,10 +2563,10 @@ function showBatchAddressDialog_(requests, skippedMessage, title) {
  * @param {{address: string, postalCode?: string, phone?: string}|string} selectedAddress ユーザーが選んだ発送先
  * @returns {{ success: boolean, message: string }}
  */
-function doFinalApproval(requestId, selectedAddress) {
-  const ss          = getSpreadsheet();
-  const cfg         = getConfig();
+function doFinalApproval_(requestId, selectedAddress) {
+  const ss          = requireManagementSheet_();
+  const cfg         = getConfig_();
   const pendingSheet = ss.getSheetByName(cfg.SHEET_NAME_PENDING);
   if (!pendingSheet) return { success: false, message: "エラー: 承認待ちシートが見つかりません。" };
-  return executeApproval(ss, pendingSheet, requestId, selectedAddress);
+  return executeApproval_(ss, pendingSheet, requestId, selectedAddress);
 }
