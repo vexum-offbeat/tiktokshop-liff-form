@@ -1664,8 +1664,15 @@ function findMonthlyShippingSheet_(sheets, approvedAt) {
   return { sheet: bestSheet, hasMonthlySheets };
 }
 
-function nextShippingRow_(sheet, headerRow, lastRow, blocks) {
-  // 空文字を返す数式も上書きしない。途中の空行は埋めず末尾に追記する。
+// ちぬやの未使用行には、SKUの入力を待つ商品名の数式が入っている。
+function isUnusedChinuyaProduct_(formula, row) {
+  const ref = "D" + row;
+  const expected = '=IF(' + ref + '="","",VLOOKUP(' + ref + ",'シート2'!A:B,2,FALSE))";
+  return formula.replace(/\s/g, "").toUpperCase() === expected;
+}
+
+function nextShippingRow_(sheet, headerRow, lastRow, blocks, chinuyaTemplate = false) {
+  // 転記列の数式は、ちぬやの空のSKU参照式だけ上書き可能とする。
   const batchSize = 1000;
   for (let bottom = lastRow; bottom > headerRow; bottom -= batchSize) {
     const top = Math.max(headerRow + 1, bottom - batchSize + 1);
@@ -1674,8 +1681,16 @@ function nextShippingRow_(sheet, headerRow, lastRow, blocks) {
       const range = sheet.getRange(top, start + 1, bottom - top + 1, end - start);
       const values = range.getValues();
       const formulas = range.getFormulas();
+      const checkSku = chinuyaTemplate && start <= 4 && end > 4;
+      const skus = checkSku ? sheet.getRange(top, 4, values.length, 1).getValues() : null;
       for (let i = values.length - 1; top + i > lastUsed; i--) {
-        if (values[i].some(value => value !== "") || formulas[i].some(Boolean)) {
+        const used = values[i].some((value, offset) => {
+          const formula = formulas[i][offset];
+          if (checkSku && start + offset === 4 && skus[i][0] === "" && value === "" &&
+              isUnusedChinuyaProduct_(formula, top + i)) return false;
+          return value !== "" || Boolean(formula);
+        });
+        if (used) {
           lastUsed = top + i;
           break;
         }
@@ -1738,7 +1753,9 @@ function appendToShopExternalSheet(shopSheetUrl, data) {
         blocks.push({ start: column, end: column + 1 });
       }
     }
-    const startRow = nextShippingRow_(targetSheet, header.row, lastRow, blocks);
+    const chinuyaTemplate = spreadsheetTitle.includes("ちぬや") && sheetTitle === "サンプル発送依頼" &&
+      cols.prodCol === 4 && normalizeShippingHeader_(headers[3]) === "sku管理番号";
+    const startRow = nextShippingRow_(targetSheet, header.row, lastRow, blocks, chinuyaTemplate);
 
     let products = data.products;
     if (!products || !Array.isArray(products) || products.length === 0) {
@@ -2503,4 +2520,3 @@ function doFinalApproval(requestId, selectedAddress) {
   if (!pendingSheet) return { success: false, message: "エラー: 承認待ちシートが見つかりません。" };
   return executeApproval(ss, pendingSheet, requestId, selectedAddress);
 }
-
