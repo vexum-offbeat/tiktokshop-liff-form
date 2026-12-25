@@ -181,9 +181,74 @@ function sheetLiteral_(value) {
 
 function submitShippingRequest(data) { return processRequestData(data); }
 
+// 申請前の照合では、LINEで確認した本人の登録状況だけを返す。
+function checkDeliveryStatus(data) {
+  try {
+    const token = data.accessToken;
+    if (typeof token !== "string" || !token || !normalizeCreatorIdKey_(data.creatorId) ||
+        !normalizeCreatorNameKey_(data.realName)) return { success: false };
+    const verified = UrlFetchApp.fetch("https://api.line.me/oauth2/v2.1/verify?access_token=" +
+      encodeURIComponent(token), { muteHttpExceptions: true });
+    if (verified.getResponseCode() !== 200) return { success: false };
+    const info = JSON.parse(verified.getContentText());
+    if (String(info.client_id) !== "2013216767" || !(info.expires_in > 0)) return { success: false };
+    const profile = UrlFetchApp.fetch("https://api.line.me/v2/profile", {
+      headers: { Authorization: "Bearer " + token }, muteHttpExceptions: true
+    });
+    if (profile.getResponseCode() !== 200) return { success: false };
+    const userId = JSON.parse(profile.getContentText()).userId;
+    if (!/^U[0-9a-f]{32}$/i.test(userId)) return { success: false };
+    const identity = { creatorId: data.creatorId, realName: data.realName, userId };
+    const record = readDeliveryRecord_(getSpreadsheet(), identity);
+    return { success: true, registered: resolveDeliveryStatus_(record, identity).success };
+  } catch (error) {
+    return { success: false };
+  }
+}
+
+function readDeliveryRecord_(ss, data) {
+  const sheet = getAddressSheet_(ss);
+  if (!sheet) throw new Error("住所管理シートが見つかりません。担当者にご連絡ください。");
+
+  const values = sheet.getDataRange().getDisplayValues();
+  const cols = readAddressSheetColumns_(values[0] || []);
+  const requiredColumns = [cols.idCol, cols.nameCol, cols.postalCol, cols.addressCol, cols.phoneCol, cols.lineIdCol];
+  if (requiredColumns.some(column => column < 0)) {
+    throw new Error("住所管理シートの見出し（ID・氏名・郵便番号・住所・電話番号・LINEID）を確認してください。");
+  }
+
+  const matches = findLinkedAddressRows_(values, cols, data.creatorId, data.userId);
+  if (matches.length > 1) {
+    throw new Error("同じLINEアカウントとクリエイターIDで住所の登録が重複しています。担当者にご連絡ください。");
+  }
+  const existingRow = matches.length ? values[matches[0] - 1] : null;
+
+  return { sheet, values, cols, matches, existingRow };
+}
+
+function resolveDeliveryStatus_({ values, cols, existingRow }, data) {
+  if (existingRow && String(existingRow[cols.addressCol] || "").trim()) {
+    return { success: true, status: "変更なし（LINE確認済）" };
+  }
+  if (!existingRow) {
+    // 新しいLINE IDに未紐付けの既存住所は、IDと氏名が一意に一致する場合だけ参照する。
+    // 住所変更やLINE IDの上書きは行わない。
+    const existingMatches = findExistingAddressRows_(values, cols, data.creatorId, data.realName);
+    if (existingMatches.length === 1 && String(values[existingMatches[0] - 1][cols.addressCol] || "").trim()) {
+      return { success: true, status: "変更なし（既存住所）" };
+    }
+  }
+  return {
+    success: false,
+    code: "ADDRESS_REQUIRED",
+    message: "登録済みのお届け先を一意に確認できませんでした。今回のお届け先を入力してください。"
+  };
+}
+
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
+    if (data?.action === "checkDeliveryStatus") return createJsonResponse(checkDeliveryStatus(data));
     return createJsonResponse(processRequestData(data));
   } catch (err) {
     Logger.log("doPost: invalid request");
@@ -1110,41 +1175,10 @@ function syncCreatorAddressSheet_(ss, data) {
     return { success: true, status: "変更あり/初回" };
   }
 
-  const sheet = getAddressSheet_(ss);
-  if (!sheet) throw new Error("住所管理シートが見つかりません。担当者にご連絡ください。");
+  const record = readDeliveryRecord_(ss, data);
+  if (data.addressConfirmed) return resolveDeliveryStatus_(record, data);
 
-  const values = sheet.getDataRange().getDisplayValues();
-  const cols = readAddressSheetColumns_(values[0] || []);
-  const requiredColumns = [cols.idCol, cols.nameCol, cols.postalCol, cols.addressCol, cols.phoneCol, cols.lineIdCol];
-  if (requiredColumns.some(column => column < 0)) {
-    throw new Error("住所管理シートの見出し（ID・氏名・郵便番号・住所・電話番号・LINEID）を確認してください。");
-  }
-
-  const matches = findLinkedAddressRows_(values, cols, data.creatorId, data.userId);
-  if (matches.length > 1) {
-    throw new Error("同じLINEアカウントとクリエイターIDで住所の登録が重複しています。担当者にご連絡ください。");
-  }
-  const existingRow = matches.length ? values[matches[0] - 1] : null;
-
-  if (data.addressConfirmed) {
-    if (existingRow && String(existingRow[cols.addressCol] || "").trim()) {
-      return { success: true, status: "変更なし（LINE確認済）" };
-    }
-    if (!existingRow) {
-      // 新しいLINE IDに未紐付けの既存住所は、IDと氏名が一意に一致する場合だけ参照する。
-      // 住所変更やLINE IDの上書きは行わない。
-      const existingMatches = findExistingAddressRows_(values, cols, data.creatorId, data.realName);
-      if (existingMatches.length === 1 && String(values[existingMatches[0] - 1][cols.addressCol] || "").trim()) {
-        return { success: true, status: "変更なし（既存住所）" };
-      }
-    }
-    return {
-      success: false,
-      code: "ADDRESS_REQUIRED",
-      message: "登録済みのお届け先を一意に確認できませんでした。今回のお届け先を入力してください。"
-    };
-  }
-
+  const { sheet, values, cols, matches, existingRow } = record;
   // LINE IDが未登録・異なる既存行は保持し、確認済みのIDで新たに登録する。
   const targetRow = matches[0] || findNextAddressInsertRow_(values, cols);
   const fields = [
