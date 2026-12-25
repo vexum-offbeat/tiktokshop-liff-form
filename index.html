@@ -237,9 +237,10 @@
       確認事項がある場合は、個別LINEにてご連絡いたします。
     </p>
     <div class="pt-4">
-      <button onclick="liff.closeWindow()" class="px-6 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold rounded-xl">
+      <button id="close-liff" hidden onclick="liff.closeWindow()" class="px-6 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold rounded-xl">
         閉じる
       </button>
+      <p id="close-tab-guide" class="text-sm font-semibold text-slate-700">送信が完了しました。このタブを閉じてください。</p>
     </div>
   </div>
 
@@ -587,6 +588,9 @@
         }
 
         document.getElementById("app").classList.add("hidden");
+        const inLine = liff.isInClient();
+        document.getElementById("close-liff").hidden = !inLine;
+        document.getElementById("close-tab-guide").hidden = inLine;
         document.getElementById("success-screen").classList.remove("hidden");
 
       } catch (err) {
